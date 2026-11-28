@@ -60,16 +60,23 @@ def check_receipt_and_hygiene() -> dict[str, Any]:
     _require(RECEIPT_PATH.is_file(), "MISSING_RECEIPT", f"Missing {RECEIPT_PATH}")
     receipt = json.loads(RECEIPT_PATH.read_text(encoding="utf-8"))
     _require(receipt.get("schema") == "silqing.v2.benchmark_receipt", "BAD_SCHEMA", "Unexpected receipt schema")
-    _require(receipt.get("release_status") == "V2_INDEPENDENT_2CLI_AUDIT_IN_PROGRESS", "BAD_STATUS", "Unexpected release_status")
+    _require(receipt.get("release_status") == "V2_POST_R2_LIVE_VERIFIED", "BAD_STATUS", "Unexpected release_status")
     _require(receipt.get("energy_control_tag") == ENERGY_CONTROL_TAG, "BAD_ENERGY_TAG", "Unexpected energy tag")
     _require(receipt.get("energy_disclaimer") == ENERGY_DISCLAIMER, "BAD_DISCLAIMER", "Missing disclaimer")
     _require(receipt.get("artifact", {}).get("slqi_sha256") == EXPECTED_SLQI_SHA256, "BAD_SLQI_SHA", "SHA256 mismatch")
     _require(receipt.get("artifact", {}).get("slqi_bytes") == EXPECTED_SLQI_BYTES, "BAD_SLQI_BYTES", "Byte count mismatch")
     parity_r = receipt.get("parity_and_safety", {})
     _require(
-        "loop_collapse_parity_err" in parity_r and parity_r.get("loop_collapse_parity_err") is None,
+        isinstance(parity_r.get("loop_collapse_parity_err"), (int, float))
+        and parity_r.get("loop_collapse_parity_status") == "LIVE_AB_VERIFIED",
         "BAD_COLLAPSE_PARITY_SCOPE",
-        "loop_collapse_parity_err must remain null until post-R2 live GPU A/B re-check",
+        "loop_collapse_parity_err must be live-verified float",
+    )
+    traps = parity_r.get("runtime_ded_iris_traps", {})
+    _require(
+        all(bool(traps.get(k)) for k in ("gpu_ded", "gpu_iris", "avx_cold_ded")),
+        "BAD_RUNTIME_TRAPS",
+        "runtime DED/IRIS/AVX cold traps must all be true",
     )
     ric = receipt.get("riccati_loopcd_and_adaptive", receipt.get("riccati_loopcd_adaptive", {}))
     base_gsm = float(ric.get("base_nll_anchors", {}).get("gsm8k", 0.0))
@@ -81,7 +88,7 @@ def check_receipt_and_hygiene() -> dict[str, Any]:
     readme_txt = readme_path.read_text(encoding="utf-8")
     _require(ENERGY_DISCLAIMER in readme_txt, "README_DISCLAIMER", "README missing mandatory energy disclaimer")
     _require("https://huggingface.co/ahrazzle/Silqing" in readme_txt, "README_HF_LINK", "README missing HF link")
-    _require("Independent 2-CLI Audit" in readme_txt, "README_AUDIT_STATUS", "README missing independent 2-CLI audit status")
+    _require("Post-R2 Live Silicon Verified" in readme_txt, "README_AUDIT_STATUS", "README missing post-R2 live verification status")
 
     return {
         "mode": "check",
