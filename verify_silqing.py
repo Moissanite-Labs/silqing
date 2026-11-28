@@ -56,10 +56,8 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def check_receipt_and_hygiene() -> dict[str, Any]:
-    """Verify V2 benchmark receipt schema, energy disclaimer, and zero-artifact repo hygiene."""
-    _require(RECEIPT_PATH.is_file(), "MISSING_RECEIPT", f"Missing {RECEIPT_PATH}")
-    receipt = json.loads(RECEIPT_PATH.read_text(encoding="utf-8"))
+def _validate_receipt_and_readme(receipt: dict[str, Any], readme_txt: str) -> dict[str, Any]:
+    """Validate V2 benchmark receipt schema, energy disclaimer, and README consistency."""
     _require(receipt.get("schema") == "silqing.v2.benchmark_receipt", "BAD_SCHEMA", "Unexpected receipt schema")
     _require(receipt.get("release_status") == "V2_POST_R2_LIVE_VERIFIED", "BAD_STATUS", "Unexpected release_status")
     _require(receipt.get("energy_control_tag") == ENERGY_CONTROL_TAG, "BAD_ENERGY_TAG", "Unexpected energy tag")
@@ -84,22 +82,28 @@ def check_receipt_and_hygiene() -> dict[str, Any]:
     k4_gsm = float(ric.get("k4_gsm8k_nll", 0.0))
     _require(math.isfinite(base_gsm) and base_gsm > 0.0, "BAD_GSM_BASE", f"Invalid baseline gsm8k NLL: {base_gsm}")
     _require(math.isfinite(k4_gsm) and k4_gsm > 0.0, "BAD_GSM_K4", f"Invalid k4 gsm8k NLL: {k4_gsm}")
-    if "k4_gsm8k_beats_baseline" in ric:
-        _require(
-            isinstance(ric["k4_gsm8k_beats_baseline"], bool)
-            and ric["k4_gsm8k_beats_baseline"] == (k4_gsm < base_gsm),
-            "BAD_GSM_VERDICT_FLAG",
-            f"k4_gsm8k_beats_baseline={ric['k4_gsm8k_beats_baseline']} inconsistent with k4={k4_gsm} vs base={base_gsm}",
-        )
+    _require(
+        "k4_gsm8k_beats_baseline" in ric,
+        "MISSING_GSM_VERDICT_FLAG",
+        "Receipt missing required boolean k4_gsm8k_beats_baseline",
+    )
+    _require(
+        isinstance(ric["k4_gsm8k_beats_baseline"], bool)
+        and ric["k4_gsm8k_beats_baseline"] == (k4_gsm < base_gsm),
+        "BAD_GSM_VERDICT_FLAG",
+        f"k4_gsm8k_beats_baseline={ric['k4_gsm8k_beats_baseline']} inconsistent with k4={k4_gsm} vs base={base_gsm}",
+    )
 
-    readme_path = REPO_ROOT / "README.md"
-    _require(readme_path.is_file(), "MISSING_README", "Missing README.md")
-    readme_txt = readme_path.read_text(encoding="utf-8")
     _require(ENERGY_DISCLAIMER in readme_txt, "README_DISCLAIMER", "README missing mandatory energy disclaimer")
     _require("https://huggingface.co/ahrazzle/Silqing" in readme_txt, "README_HF_LINK", "README missing HF link")
     _require("Post-R2 Live Silicon Verified" in readme_txt, "README_AUDIT_STATUS", "README missing post-R2 live verification status")
     if k4_gsm >= base_gsm:
-        _require("(<1.2832" not in readme_txt, "README_GSM_INEQUALITY", "README contradicts unmet k4_gsm8k_nll")
+        gsm_lt_pat = re.compile(r"(?:<|&lt;)\s*=?\s*" + re.escape(f"{base_gsm:.4f}") + r"\d*")
+        _require(
+            gsm_lt_pat.search(readme_txt) is None,
+            "README_GSM_INEQUALITY",
+            f"README contradicts unmet k4_gsm8k_nll ({k4_gsm:.4f} >= {base_gsm:.4f})",
+        )
 
     return {
         "mode": "check",
@@ -109,9 +113,56 @@ def check_receipt_and_hygiene() -> dict[str, Any]:
     }
 
 
+def _expect_fail_code(fn: Any, expected_code: str) -> None:
+    """Assert that a validation call raises ValueError tagged with expected_code."""
+    try:
+        fn()
+    except ValueError as exc:
+        _require(f"[{expected_code}]" in str(exc), "NEG_CTRL_CODE", f"Expected {expected_code}, got {exc}")
+        return
+    raise ValueError(f"[NEG_CTRL_PASS] Expected [{expected_code}] failure but validation passed")
+
+
+def _run_receipt_guard_selftests(receipt: dict[str, Any], readme_txt: str) -> int:
+    """Verify negative controls for mandatory GSM8K verdict flag and dynamic inequality regex."""
+    import copy
+
+    ric_key = "riccati_loopcd_and_adaptive" if "riccati_loopcd_and_adaptive" in receipt else "riccati_loopcd_adaptive"
+
+    r_missing = copy.deepcopy(receipt)
+    r_missing[ric_key].pop("k4_gsm8k_beats_baseline", None)
+    _expect_fail_code(lambda: _validate_receipt_and_readme(r_missing, readme_txt), "MISSING_GSM_VERDICT_FLAG")
+
+    r_flipped = copy.deepcopy(receipt)
+    r_flipped[ric_key]["k4_gsm8k_beats_baseline"] = True
+    _expect_fail_code(lambda: _validate_receipt_and_readme(r_flipped, readme_txt), "BAD_GSM_VERDICT_FLAG")
+
+    for bad_cmp in ("(< 1.2832)", "<1.2832", "<= 1.283221"):
+        _expect_fail_code(lambda bc=bad_cmp: _validate_receipt_and_readme(receipt, readme_txt + f"\n{bc}\n"), "README_GSM_INEQUALITY")
+
+    r_alt = copy.deepcopy(receipt)
+    r_alt[ric_key]["base_nll_anchors"]["gsm8k"] = 1.5
+    r_alt[ric_key]["k4_gsm8k_nll"] = 1.6
+    _expect_fail_code(lambda: _validate_receipt_and_readme(r_alt, readme_txt + "\n< 1.5000\n"), "README_GSM_INEQUALITY")
+    return 6
+
+
+def check_receipt_and_hygiene() -> dict[str, Any]:
+    """Verify V2 benchmark receipt schema, energy disclaimer, and zero-artifact repo hygiene."""
+    _require(RECEIPT_PATH.is_file(), "MISSING_RECEIPT", f"Missing {RECEIPT_PATH}")
+    receipt = json.loads(RECEIPT_PATH.read_text(encoding="utf-8"))
+    readme_path = REPO_ROOT / "README.md"
+    _require(readme_path.is_file(), "MISSING_README", "Missing README.md")
+    readme_txt = readme_path.read_text(encoding="utf-8")
+    return _validate_receipt_and_readme(receipt, readme_txt)
+
+
 def run_cpu_selftest() -> dict[str, Any]:
-    """Run offline receipt check and pure-CPU test suite."""
+    """Run offline receipt check, negative-control self-tests, and pure-CPU test suite."""
     chk = check_receipt_and_hygiene()
+    receipt = json.loads(RECEIPT_PATH.read_text(encoding="utf-8"))
+    readme_txt = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    neg_ctrls = _run_receipt_guard_selftests(receipt, readme_txt)
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
     r_test = subprocess.run(
         [sys.executable, "-I", "-B", str(REPO_ROOT / "tests" / "test_silqing_cpu.py")],
@@ -128,6 +179,7 @@ def run_cpu_selftest() -> dict[str, Any]:
         "mode": "cpu-selftest",
         "status": "PASS",
         "receipt_check": chk,
+        "receipt_neg_controls": neg_ctrls,
         "cpu_suite": cpu_res,
     }
 

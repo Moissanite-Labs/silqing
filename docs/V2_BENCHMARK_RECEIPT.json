@@ -2,7 +2,7 @@
   "schema": "silqing.v2.benchmark_receipt",
   "release_status": "V2_POST_R2_LIVE_VERIFIED",
   "audit_note": "Silqing V2 release — post-R2 live RTX 3080 + i9-11900H verification completed across runtime fail-closed DED/IRIS/AVX-512 cold-batch traps (3/3), real 1-pass KV-collapse A/B diff, multi-seq_pos B=16/B=2 parity, physical Kirchhoff invariant audit, per-split HYST_2 resets, and admission-filtered lru_filtered_swaps chatter_cut.",
-  "r3_harness_hardening_note": "Post-R2 R3 harness & prose hardening (CPU + sm_86 SASS verified; all live RTX 3080 benchmark numbers preserved unmodified): added init_hyst2_tables()+reset_stats() to both P223c A/B arms in silqing_engine_forward_step_batch, aligned ClassLRU CRF(128) continuous crf_decay_rate(128u) vs selftest-contract crf_8tier_mult/SWAR127 scope, and replaced verify_silqing.py hardcoded GSM8K failure inequality with finite-anchor + k4_gsm8k_beats_baseline consistency checking.",
+  "r3_harness_hardening_note": "Post-R2 R3/R4 harness & prose hardening (CPU + sm_86 SASS verified; all live RTX 3080 benchmark numbers preserved unmodified): added init_hyst2_tables()+reset_stats() to both P223c A/B arms in silqing_engine_forward_step_batch, aligned ClassLRU CRF(128) continuous crf_decay_rate(128u) vs selftest-contract crf_8tier_mult/SWAR127 scope, and required k4_gsm8k_beats_baseline unconditionally with dynamic base_gsm README inequality checking in verify_silqing.py.",
   "upstream_model": "thinkingmachines/Inkling-2-Mini",
   "upstream_license": "apache-2.0",
   "huggingface_repo": "https://huggingface.co/ahrazzle/Silqing",
