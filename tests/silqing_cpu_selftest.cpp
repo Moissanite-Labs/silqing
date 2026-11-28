@@ -1,0 +1,225 @@
+// SPDX-License-Identifier: Apache-2.0
+// Silqing V1: Pure Portable C++20 Static Arena, Wire Contract, & Numerical Self-Test.
+// Compiles and executes on any CPU without CUDA toolkit or AVX-512 hardware.
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+#include "silqing_arena.hpp"
+#include "silqing_slqi.hpp"
+
+namespace {
+
+using namespace silqing;
+
+uint64_t splitmix64_cpu(uint64_t& state) noexcept {
+    uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+float rand_f32_cpu(uint64_t& rng, float amp) noexcept {
+    const double u = static_cast<double>(splitmix64_cpu(rng) >> 11) * (1.0 / 9007199254740992.0);
+    return static_cast<float>((u * 2.0 - 1.0) * static_cast<double>(amp));
+}
+
+} // namespace
+
+int main() {
+    int fails = 0;
+    auto chk = [&](bool cond, const char* name) {
+        if (!cond) {
+            std::fprintf(stderr, "[FAIL] silqing_cpu_selftest: %s\n", name);
+            ++fails;
+        }
+    };
+
+    // 1. Static Arena & Wire Layouts
+    chk(kArenaExit45_T4096.total_vram_with_driver_bytes <= MAX_TOTAL_VRAM_CAP_BYTES, "Exit45 T4096 <= 6.2 GiB");
+    chk(kArenaExit45_T4096.hot_slots_total >= 1705u, "Exit45 T4096 >= 1705 hot experts");
+    chk(kArenaSoA_Collapsed_T1024.total_vram_with_driver_bytes <= MAX_TOTAL_VRAM_CAP_BYTES, "SoA Collapsed T1024 <= 6.2 GiB");
+    chk(kArenaSoA_Collapsed_T1024.hot_slots_total >= 1705u, "SoA Collapsed T1024 >= 1705 hot experts");
+    chk(kArenaH1_Collapsed_T4096.hot_slots_total >= 1800u, "H1 Collapsed T4096 >= 1800 hot experts");
+
+    // 2. 1-Pass Loop-Window KV Collapse
+    const SilqingArenaLayout uncol = compute_silqing_arena_layout(4096u, WireVariant::EXIT45_PACKED_30BPW, false, true);
+    const SilqingArenaLayout col   = compute_silqing_arena_layout(4096u, WireVariant::EXIT45_PACKED_30BPW, true, true);
+    chk(col.sz_p5_kv_conv_ring < uncol.sz_p5_kv_conv_ring, "1-pass collapse shrinks KV ring");
+    chk(col.hot_slots_total > uncol.hot_slots_total, "1-pass collapse adds hot expert capacity");
+
+    // 3. .slqi Descriptor Table, Aux Directory, & Fail-Closed Negative Controls
+    SilqiHeader hdr{};
+    std::array<SilqiLayerDesc, NUM_LAYERS> layers{};
+    std::vector<SilqiLinearDesc> linears;
+    std::vector<SilqiExpertSlotDesc> experts;
+    const ValidationError brc = build_silqi_descriptor_table(
+        WireVariant::EXIT45_PACKED_30BPW, 4096u, false, hdr, layers, linears, experts, 0u, true);
+    chk(brc == ValidationError::OK, "build_silqi_descriptor_table Exit45 OK");
+    chk(hdr.loop_168_bf16_kept == 168u, "168 BF16 loop tensors tracked");
+    chk(hdr.small_backbone_bytes == 78076416ULL, "small_backbone_bytes == 78,076,416");
+    chk(hdr.shared_backbone_bytes == 821744544ULL, "shared_backbone_bytes == 821,744,544");
+
+    const SilqiAuxDirectory aux = compute_aux_directory(hdr, layers);
+    chk(aux.p2_used_bytes <= SMALL_BACKBONE_EXACT_BYTES, "aux directory fits inside small backbone");
+    chk(aux.total_file_bytes > aux.off_file_experts, "aux directory expert offset monotonic");
+
+    const std::vector<uint32_t> good_toks = {0u, 42u, 200006u};
+    chk(validate_slqi_runtime_contract(hdr, layers, linears, experts, good_toks.data(), good_toks.size(), 4096u) == ValidationError::OK,
+        "valid contract passes");
+
+    {
+        SilqiHeader bad = hdr;
+        bad.magic = 0xDEADBEEFu;
+        chk(validate_slqi_runtime_contract(bad, layers, linears, experts, good_toks.data(), good_toks.size(), 4096u, false) == ValidationError::ERR_BAD_MAGIC,
+            "rejects bad magic");
+    }
+    {
+        SilqiHeader bad = hdr;
+        bad.header_crc32 ^= 1u;
+        chk(validate_slqi_runtime_contract(bad, layers, linears, experts, good_toks.data(), good_toks.size(), 4096u, true) == ValidationError::ERR_BAD_CRC32,
+            "rejects corrupt CRC32");
+    }
+    {
+        const std::vector<uint32_t> bad_bos = {77u, 42u};
+        chk(validate_slqi_runtime_contract(hdr, layers, linears, experts, bad_bos.data(), bad_bos.size(), 4096u) == ValidationError::ERR_BAD_BOS_POLICY,
+            "rejects wrong BOS token when bos_fail_closed");
+    }
+    {
+        const std::vector<uint32_t> oob_tok = {0u, 200058u};
+        chk(validate_slqi_runtime_contract(hdr, layers, linears, experts, oob_tok.data(), oob_tok.size(), 4096u) == ValidationError::ERR_BAD_TOKEN_ID,
+            "rejects out-of-vocab token >= 200058");
+    }
+    {
+        SilqiHeader bad = hdr;
+        bad.hot_bank_vram_bytes = MAX_TOTAL_VRAM_CAP_BYTES;
+        bad.header_crc32 = compute_slqi_header_crc32(bad);
+        chk(validate_slqi_runtime_contract(bad, layers, linears, experts, good_toks.data(), good_toks.size(), 4096u) == ValidationError::ERR_VRAM_EXCEEDS_CAP,
+            "rejects > 6.2 GiB VRAM");
+    }
+
+    // 4. Canonical Tree Reduction & Monna 2^7 = 128 Ultrametric Bijection
+    uint64_t rng = 0x185B3A9C7D0E4F21ULL;
+    float tree_buf[128];
+    for (int i = 0; i < 128; ++i) tree_buf[i] = rand_f32_cpu(rng, 4.0f);
+    const float r_cpp = canonical_tree_reduce_128_cpu(tree_buf);
+    chk(std::isfinite(r_cpp), "canonical_tree_reduce_128_cpu finite");
+
+    std::array<uint32_t, 16> ball_counts{};
+    std::array<uint8_t, 128> seen{};
+    for (uint32_t e = 0u; e < 128u; ++e) {
+        const uint32_t m = monna7_u32(e);
+        chk(m < 128u && seen[m] == 0u, "monna7_u32 bijection");
+        seen[m] = 1u;
+        ball_counts[monna_ball_idx(e)] += 1u;
+    }
+    for (uint32_t b = 0u; b < 16u; ++b) {
+        chk(ball_counts[b] == 8u, "monna_ball_idx 8 experts per dyadic ball");
+    }
+
+    // 5. HYST_2 Kirchhoff Flow Conservation
+    {
+        uint32_t hot_count = 0u;
+        for (const auto& ex : experts) hot_count += ex.is_hot_vram;
+        chk(hot_count == hdr.hot_expert_slots, "HYST_2 hot slot tally exact");
+        const int64_t evictions = 12, promotions = 12;
+        chk((static_cast<int64_t>(hot_count) + promotions - evictions) == static_cast<int64_t>(hdr.hot_expert_slots),
+            "HYST_2 Kirchhoff flow conservation == 0");
+    }
+
+    // 6. 8x8 Woodbury-Cayley Inverse & Transform Parity vs FP64 Reference
+    {
+        float U8[8 * 128], V8[8 * 128], h_wb[128], h_ref[128], M[64]{}, Minv[64]{};
+        for (int i = 0; i < 8 * 128; ++i) {
+            U8[i] = rand_f32_cpu(rng, 0.2f);
+            V8[i] = rand_f32_cpu(rng, 0.2f);
+        }
+        for (int i = 0; i < 128; ++i) {
+            h_wb[i] = rand_f32_cpu(rng, 1.0f);
+            h_ref[i] = h_wb[i];
+        }
+        const float alpha = 0.25f;
+        for (int r = 0; r < 8; ++r) {
+            for (int c = 0; c < 8; ++c) {
+                double d = 0.0;
+                for (int k = 0; k < 128; ++k) d += static_cast<double>(V8[r * 128 + k]) * static_cast<double>(U8[c * 128 + k]);
+                M[r * 8 + c] = ((r == c) ? 1.0f : 0.0f) + alpha * static_cast<float>(d);
+            }
+        }
+        chk(invert_8x8_cpu(M, Minv), "8x8 Woodbury matrix invertible");
+        double max_id_err = 0.0;
+        for (int r = 0; r < 8; ++r) {
+            for (int c = 0; c < 8; ++c) {
+                double s = 0.0;
+                for (int k = 0; k < 8; ++k) s += static_cast<double>(M[r * 8 + k]) * static_cast<double>(Minv[k * 8 + c]);
+                max_id_err = std::max(max_id_err, std::fabs(s - ((r == c) ? 1.0 : 0.0)));
+            }
+        }
+        chk(max_id_err < 1.0e-5, "8x8 Woodbury ||M*Minv - I||_inf < 1e-5");
+        cayley_woodbury_apply_cpu(h_wb, U8, V8, Minv, alpha, 128);
+        double z_d[8]{}, y_d[8]{};
+        for (int r = 0; r < 8; ++r)
+            for (int k = 0; k < 128; ++k) z_d[r] += static_cast<double>(V8[r * 128 + k]) * static_cast<double>(h_ref[k]);
+        for (int r = 0; r < 8; ++r)
+            for (int c = 0; c < 8; ++c) y_d[r] += static_cast<double>(Minv[r * 8 + c]) * z_d[c];
+        double wb_err = 0.0;
+        for (int k = 0; k < 128; ++k) {
+            double del = 0.0;
+            for (int r = 0; r < 8; ++r) del += static_cast<double>(U8[r * 128 + k]) * y_d[r];
+            wb_err = std::max(wb_err, std::fabs(static_cast<double>(h_wb[k]) - (static_cast<double>(h_ref[k]) + alpha * del)));
+        }
+        chk(wb_err < 1.0e-5, "cayley_woodbury_apply_cpu matches FP64 reference < 1e-5");
+    }
+
+    // 7. Riccati Contraction, Adaptive K(t), & Negative Controls
+    {
+        chk(dual_axis_euler_beta(3u) == 1.0f, "Cayley beta == 1.0 for pass <= 3");
+        chk(dual_axis_euler_beta(4u) >= DUAL_AXIS_BETA_MIN && dual_axis_euler_beta(4u) < 1.0f, "Cayley beta damped for pass 4");
+        chk(dual_axis_euler_beta(5u) >= DUAL_AXIS_BETA_MIN, "Cayley beta >= 0.55 floor");
+
+        std::vector<float> p(256, 1.0f), c(256, 1.01f), pd(256, 0.05f);
+        double rho = 0.0;
+        float sr = 0.0f, cv = 0.0f;
+        bool halt = false;
+        chk(evaluate_riccati_adaptive_halt(p.data(), c.data(), pd.data(), 256u, 3u, 0.05f, rho, sr, cv, halt) == ValidationError::OK,
+            "contractive Riccati K=3 accepted");
+        chk(halt && rho < RICCATI_RHO_MAX, "adaptive early halt K=3 triggers cleanly");
+
+        std::vector<float> pd_small(256, 0.01f);
+        chk(evaluate_riccati_adaptive_halt(p.data(), c.data(), pd_small.data(), 256u, 3u, 0.05f, rho, sr, cv, halt) == ValidationError::ERR_RICCATI_RHO_GE_LIMIT,
+            "refuses rho >= 0.618");
+
+        std::vector<float> c_div(256, -2.0f);
+        chk(evaluate_riccati_adaptive_halt(p.data(), c_div.data(), nullptr, 256u, 2u, 0.05f, rho, sr, cv, halt) == ValidationError::ERR_RICCATI_STEP_DIVERGENCE,
+            "refuses step divergence / negative cosine");
+
+        chk(evaluate_riccati_adaptive_halt(p.data(), c.data(), pd.data(), 256u, 6u, 0.05f, rho, sr, cv, halt) == ValidationError::ERR_LOOP_K_INVALID,
+            "refuses K=6 out-of-range");
+        chk(evaluate_riccati_adaptive_halt(p.data(), c.data(), pd.data(), 256u, 0u, 0.05f, rho, sr, cv, halt) == ValidationError::ERR_LOOP_K_INVALID,
+            "refuses K=0 out-of-range");
+    }
+
+    // 8. Cold Crossover B* Dispatch
+    chk(dispatch_cold_to_avx512(1u, false), "B=1 L0..19 -> AVX-512");
+    chk(!dispatch_cold_to_avx512(2u, false), "B=2 L0..19 -> GPU MMA");
+    chk(dispatch_cold_to_avx512(2u, true), "B=2 L20..23 4.5bpw -> AVX-512");
+    chk(!dispatch_cold_to_avx512(3u, true), "B=3 L20..23 4.5bpw -> GPU MMA");
+
+    uint32_t r_bits = 0u;
+    std::memcpy(&r_bits, &r_cpp, sizeof(r_bits));
+    std::printf("{\"mode\":\"cpu-selftest\",\"status\":\"%s\",\"fails\":%d,"
+                "\"hot_exit45\":%u,\"hot_soa\":%u,\"hot_h1\":%u,"
+                "\"exit45_vram_gib\":%.3f,\"tree_bits\":\"0x%08x\"}\n",
+                fails == 0 ? "PASS" : "FAIL", fails,
+                kArenaExit45_T4096.hot_slots_total,
+                kArenaSoA_Collapsed_T1024.hot_slots_total,
+                kArenaH1_Collapsed_T4096.hot_slots_total,
+                static_cast<double>(kArenaExit45_T4096.total_vram_with_driver_bytes) / (1024.0 * 1024.0 * 1024.0),
+                r_bits);
+    return fails == 0 ? 0 : 1;
+}

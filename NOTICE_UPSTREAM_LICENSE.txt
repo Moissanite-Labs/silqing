@@ -1,0 +1,6 @@
+Upstream Base Model: thinkingmachines/Inkling-2-Mini
+License: Apache License 2.0 (inherited from thinkingmachines/Inkling-2-Mini)
+Upstream Model Card: https://huggingface.co/thinkingmachines/Inkling-2-Mini
+License Text: https://www.apache.org/licenses/LICENSE-2.0 (full copy in LICENSE)
+Hugging Face Artifact Release: https://huggingface.co/ahrazzle/Silqing
+Source Repository: https://github.com/Moissanite-Labs/silqing

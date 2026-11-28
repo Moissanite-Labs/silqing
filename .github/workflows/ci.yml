@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-parity-and-hygiene:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Hygiene, leak, CRLF, zero-weights, and zero-bare-assert check
+        run: |
+          python3 -I -B - <<'PY'
+          import ast
+          from pathlib import Path
+          import re
+
+          root = Path(".")
+          slash = chr(47)
+          rx_home = re.compile(slash + "ho" + "me" + slash + r"[A-Za-z0-9._-]+")
+          rx_users = re.compile(slash + "Us" + "ers" + slash + r"[A-Za-z0-9._-]+")
+          rx_secret = re.compile(r"(?:hf_[A-Za-z0-9]{20}|ghp_[A-Za-z0-9]{20}|gho_[A-Za-z0-9]{20}|github_pat_[A-Za-z0-9_]{20}|sk-[A-Za-z0-9]{20}|AKIA[0-9A-Z]{16})")
+          for p in sorted(root.rglob("*")):
+              if ".git" in p.parts:
+                  continue
+              if p.is_symlink():
+                  raise SystemExit(f"Symlink forbidden: {p}")
+              if p.name == "__pycache__" or p.suffix in (".pyc", ".pyo", ".safetensors", ".slqi", ".slgb", ".so", ".o", ".a", ".bin", ".pt", ".pth"):
+                  raise SystemExit(f"Forbidden build/weight artifact: {p}")
+              if p.is_file():
+                  raw = p.read_bytes()
+                  if raw[:4] == b"\x7fELF":
+                      raise SystemExit(f"ELF binary forbidden: {p}")
+                  if p.suffix in (".py", ".md", ".txt", ".json", ".yml", ".yaml", ".toml", ".c", ".cpp", ".hpp", ".cu", ".cuh") or p.name == "Makefile":
+                      if b"\r" in raw:
+                          raise SystemExit(f"CRLF line ending in {p}")
+                      txt = raw.decode("utf-8")
+                      if rx_home.search(txt) or rx_users.search(txt):
+                          raise SystemExit(f"Host user path leak in {p}")
+                      if rx_secret.search(txt):
+                          raise SystemExit(f"Secret pattern detected in {p}")
+                      if p.suffix == ".py":
+                          tree = ast.parse(txt, filename=str(p))
+                          for node in ast.walk(tree):
+                              if isinstance(node, ast.Assert):
+                                  raise SystemExit(f"Bare assert in {p}:{getattr(node, 'lineno', 0)}")
+          print("HYGIENE_PASS=1")
+          PY
+
+      - name: Compile C++20 reference & AVX-512 C11 targets
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          make compile-cpu compile-avx512
+
+      - name: Run 3x -I isolated parity pure-CPU unit tests & verification suite
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          python3 -I -B tests/test_silqing_cpu.py > /tmp/silqing_test_b.out
+          python3 -I -O -B tests/test_silqing_cpu.py > /tmp/silqing_test_ob.out
+          python3 -I -B -W error tests/test_silqing_cpu.py > /tmp/silqing_test_werr.out
+          cmp -s /tmp/silqing_test_b.out /tmp/silqing_test_ob.out
+          cmp -s /tmp/silqing_test_b.out /tmp/silqing_test_werr.out
+          cat /tmp/silqing_test_b.out
+
+          python3 -I -B verify_silqing.py --cpu-selftest > /tmp/silqing_ver_b.out
+          python3 -I -O -B verify_silqing.py --cpu-selftest > /tmp/silqing_ver_ob.out
+          python3 -I -B -W error verify_silqing.py --cpu-selftest > /tmp/silqing_ver_werr.out
+          cmp -s /tmp/silqing_ver_b.out /tmp/silqing_ver_ob.out
+          cmp -s /tmp/silqing_ver_b.out /tmp/silqing_ver_werr.out
+          python3 -I -B verify_silqing.py --check
+          make clean
+          rm -f /tmp/silqing_test_b.out /tmp/silqing_test_ob.out /tmp/silqing_test_werr.out \
+                /tmp/silqing_ver_b.out /tmp/silqing_ver_ob.out /tmp/silqing_ver_werr.out
+          echo "R4_3X_ISOLATED_PARITY_PASS=1"
