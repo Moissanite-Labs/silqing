@@ -157,7 +157,7 @@ def check_repo_hygiene(failures: list[str]) -> dict[str, int]:
             check_cond(rx_home.search(txt) is None, f"home_path_leak:{rel}", failures)
             check_cond(rx_users.search(txt) is None, f"users_path_leak:{rel}", failures)
             check_cond(rx_secret.search(txt) is None, f"secret_leak:{rel}", failures)
-            if p.name not in ("test_silqing_cpu.py", "verify_silqing.py"):
+            if p.name != "test_silqing_cpu.py":
                 check_cond(INTERNAL_ID_RE.search(txt) is None, f"internal_id_leak:{rel}", failures)
             if p.suffix == ".py":
                 tree = ast.parse(txt, filename=rel)

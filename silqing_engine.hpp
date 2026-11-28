@@ -3328,14 +3328,18 @@ SILQ_ABI_FN int silqing_engine_forward_step_batch(
     const bool prev_collapse = eng->collapse_kv_1pass();
 
     eng->set_collapse_kv_1pass(false);
+    eng->init_hyst2_tables();
     eng->reset_kv_cache();
+    eng->reset_stats();
     if (!eng->step(tokens_b, B, 0u, k_passes, tau_halt, logits_uncollapsed.data(), nullptr, nullptr)) {
         eng->set_collapse_kv_1pass(prev_collapse);
         return -2;
     }
 
     eng->set_collapse_kv_1pass(true);
+    eng->init_hyst2_tables();
     eng->reset_kv_cache();
+    eng->reset_stats();
     if (!eng->step(tokens_b, B, 0u, k_passes, tau_halt, logits_collapsed.data(), nullptr, nullptr)) {
         eng->set_collapse_kv_1pass(prev_collapse);
         return -2;

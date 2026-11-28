@@ -252,10 +252,10 @@ int main() {
             chk(!swar_negate_u64_127_checked(bw, bad_out) && bad_out == 0ULL, "SWAR127 checked fails closed");
             chk(swar_negate_u64_127(bw) == 0ULL, "SWAR127 fails closed to 0");
         }
-        chk(std::fabs(crf_decay_rate(128u) - std::exp(-std::log(2.0) / 128.0)) < 1.0e-12, "ClassLRU CRF(128) decay exact");
+        chk(std::fabs(crf_decay_rate(128u) - std::exp(-std::log(2.0) / 128.0)) < 1.0e-12, "ClassLRU CRF(128) continuous decay exact");
         chk(crf_8tier_mult(0u) == 1.0 && std::fabs(crf_8tier_mult(128u) - 0.5) < 1.0e-12 &&
             std::fabs(crf_8tier_mult(256u) - 0.25) < 1.0e-12 && crf_8tier_mult(512u) < 0.09,
-            "ClassLRU 8-tier curve half_life=128 exact & monotonic");
+            "ClassLRU selftest-contract 8-tier curve half_life=128 exact & monotonic");
 
         // Watchdog traps poisoned_u32 / ded / iris / refusal strictly
         {

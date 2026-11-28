@@ -1334,7 +1334,7 @@ inline void apply_riccati_cayley_extrapolation_f32(
     for (size_t i = 0u; i < dim; ++i) h_next_out[i] = h_prev[i] + total_sc * step_vec[i];
 }
 
-// V2 carry-free SWAR two's-complement negation for 8 packed bytes strictly in [1..127] (selftest-contract helper)
+// V2 carry-free SWAR two's-complement negation for 8 packed bytes strictly in [1..127] (selftest-contract-only helper; runtime dpbusd handles full signed INT8 including 0x00)
 constexpr bool swar127_in_domain_u64(uint64_t packed_bytes) noexcept {
     return ((packed_bytes & 0x8080808080808080ULL) == 0ULL) &&
            (((packed_bytes - 0x0101010101010101ULL) & (~packed_bytes) & 0x8080808080808080ULL) == 0ULL);
@@ -1354,11 +1354,12 @@ constexpr bool swar_negate_u64_127_checked(uint64_t packed_bytes, uint64_t& out)
     return true;
 }
 
-// V2 ClassLRU 8-tier exponential CRF(half_life=128) weight and decay
+// V2 ClassLRU continuous exponential CRF(half_life=128) per-step decay used at runtime in begin_hyst2_layer()
 inline double crf_decay_rate(uint32_t half_life = 128u) noexcept {
     return std::exp(-0.6931471805599453 / static_cast<double>(half_life > 0u ? half_life : 128u));
 }
 
+// Selftest-contract-only discrete 8-tier CRF curve (age_steps >> 6); runtime begin_hyst2_layer() applies crf_decay_rate(128u) directly
 constexpr double crf_8tier_mult(uint32_t age_steps) noexcept {
     constexpr double kTiers[8] = {
         1.0, 0.7071067811865476, 0.5, 0.3535533905932738,

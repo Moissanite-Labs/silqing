@@ -2,6 +2,7 @@
   "schema": "silqing.v2.benchmark_receipt",
   "release_status": "V2_POST_R2_LIVE_VERIFIED",
   "audit_note": "Silqing V2 release — post-R2 live RTX 3080 + i9-11900H verification completed across runtime fail-closed DED/IRIS/AVX-512 cold-batch traps (3/3), real 1-pass KV-collapse A/B diff, multi-seq_pos B=16/B=2 parity, physical Kirchhoff invariant audit, per-split HYST_2 resets, and admission-filtered lru_filtered_swaps chatter_cut.",
+  "r3_harness_hardening_note": "Post-R2 R3 harness & prose hardening (CPU + sm_86 SASS verified; all live RTX 3080 benchmark numbers preserved unmodified): added init_hyst2_tables()+reset_stats() to both P223c A/B arms in silqing_engine_forward_step_batch, aligned ClassLRU CRF(128) continuous crf_decay_rate(128u) vs selftest-contract crf_8tier_mult/SWAR127 scope, and replaced verify_silqing.py hardcoded GSM8K failure inequality with finite-anchor + k4_gsm8k_beats_baseline consistency checking.",
   "upstream_model": "thinkingmachines/Inkling-2-Mini",
   "upstream_license": "apache-2.0",
   "huggingface_repo": "https://huggingface.co/ahrazzle/Silqing",
@@ -60,7 +61,7 @@
     "q_keep_qr_orth_err": 5.101343902857991e-09
   },
   "cache_and_prefetch_b1_k3": {
-    "policy": "ClassLRU CRF(128) (8-tier age_steps>>6) + cpu_share + Monna 2^7 ultrametric slabs",
+    "policy": "ClassLRU CRF(128) (continuous crf_decay_rate(128u); crf_8tier_mult selftest-contract-only) + cpu_share + Monna 2^7 ultrametric slabs",
     "chatter_cut_denominator_scope": "Live verified with per-split silqing_engine_reset_hyst2(), physical Kirchhoff invariant auditing, admission-filtered lru_filtered_swaps (19,030) and 1-hit lru_swaps (23,972)",
     "hyst2_hit_rate": 0.950659,
     "hyst2_chatter_cut_frac": 0.962165,
@@ -86,6 +87,7 @@
     "k4_wt2_nll": 2.6193719506263733,
     "k4_countdown_nll": 0.965976725021998,
     "k4_gsm8k_nll": 1.3873944977919261,
+    "k4_gsm8k_beats_baseline": false,
     "k5_wt2_nll": 2.688232421875,
     "k5_max_rho_hat": 0.5600000023841858,
     "k4_max_step_ratio": 0.45415979623794556,

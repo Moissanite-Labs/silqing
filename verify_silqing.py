@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -81,7 +82,15 @@ def check_receipt_and_hygiene() -> dict[str, Any]:
     ric = receipt.get("riccati_loopcd_and_adaptive", receipt.get("riccati_loopcd_adaptive", {}))
     base_gsm = float(ric.get("base_nll_anchors", {}).get("gsm8k", 0.0))
     k4_gsm = float(ric.get("k4_gsm8k_nll", 0.0))
-    _require(k4_gsm > base_gsm > 0.0, "BAD_GSM_INEQUALITY", f"Expected k4_gsm8k_nll > baseline, got {k4_gsm} vs {base_gsm}")
+    _require(math.isfinite(base_gsm) and base_gsm > 0.0, "BAD_GSM_BASE", f"Invalid baseline gsm8k NLL: {base_gsm}")
+    _require(math.isfinite(k4_gsm) and k4_gsm > 0.0, "BAD_GSM_K4", f"Invalid k4 gsm8k NLL: {k4_gsm}")
+    if "k4_gsm8k_beats_baseline" in ric:
+        _require(
+            isinstance(ric["k4_gsm8k_beats_baseline"], bool)
+            and ric["k4_gsm8k_beats_baseline"] == (k4_gsm < base_gsm),
+            "BAD_GSM_VERDICT_FLAG",
+            f"k4_gsm8k_beats_baseline={ric['k4_gsm8k_beats_baseline']} inconsistent with k4={k4_gsm} vs base={base_gsm}",
+        )
 
     readme_path = REPO_ROOT / "README.md"
     _require(readme_path.is_file(), "MISSING_README", "Missing README.md")
@@ -89,6 +98,8 @@ def check_receipt_and_hygiene() -> dict[str, Any]:
     _require(ENERGY_DISCLAIMER in readme_txt, "README_DISCLAIMER", "README missing mandatory energy disclaimer")
     _require("https://huggingface.co/ahrazzle/Silqing" in readme_txt, "README_HF_LINK", "README missing HF link")
     _require("Post-R2 Live Silicon Verified" in readme_txt, "README_AUDIT_STATUS", "README missing post-R2 live verification status")
+    if k4_gsm >= base_gsm:
+        _require("(<1.2832" not in readme_txt, "README_GSM_INEQUALITY", "README contradicts unmet k4_gsm8k_nll")
 
     return {
         "mode": "check",
