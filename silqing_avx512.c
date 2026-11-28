@@ -337,9 +337,27 @@ static inline uint32_t silq_check_p0_avx512(const uint8_t* p0_16) {
 #endif
 }
 
-/* Carry-free [1..127] SWAR bytewise two's-complement negation across 8 lanes */
+/* Carry-free [1..127] SWAR bytewise two's-complement negation across 8 lanes (selftest-contract helper) */
+int silqing_swar127_in_domain_u64(uint64_t x) {
+    return (((x & 0x8080808080808080ULL) == 0ULL) &&
+            (((x - 0x0101010101010101ULL) & (~x) & 0x8080808080808080ULL) == 0ULL))
+        ? 1
+        : 0;
+}
+
 uint64_t silqing_swar127_negate_u64(uint64_t x) {
+    if (!silqing_swar127_in_domain_u64(x)) return 0ULL;
     return (~x) + 0x0101010101010101ULL;
+}
+
+int silqing_swar127_negate_u64_checked(uint64_t x, uint64_t* out) {
+    if (!out) return -1;
+    if (!silqing_swar127_in_domain_u64(x)) {
+        *out = 0ULL;
+        return -1;
+    }
+    *out = (~x) + 0x0101010101010101ULL;
+    return 0;
 }
 
 /* Vectorized 8-codeword [16,11,4] SECDED check across 8 uint64_t (4 groups of 32 weights = 4.5 bpw) */
@@ -1686,7 +1704,7 @@ int silqing_avx512_run_cold_batch(
         if (p->worker_stats[t].safe_halt != 0) tot.safe_halt = 1;
     }
     if (out_stats) *out_stats = tot;
-    if (tot.safe_halt != 0) {
+    if (tot.safe_halt != 0 || tot.ded_trapped != 0u) {
         memset(y_accum_batch, 0, sizeof(float) * (size_t)n_tokens * (size_t)SILQ_HIDDEN_SIZE);
         return -1;
     }
@@ -1966,7 +1984,7 @@ int silqing_avx512_run_selftest(int verbose) {
     ulp_ffn45 = silq_max_ulp_diff(y_ffn_1t, y_ffn_8t, SILQ_HIDDEN_SIZE);
     if (ulp_ffn45 != 0ULL || s1.sec_repaired != 0u || s8.sec_repaired != 0u) fail = 1;
 
-    /* 3. V2 carry-free [1..127] SWAR negation + run_cold_batch parity */
+    /* 3. V2 carry-free [1..127] SWAR negation + negative guards + run_cold_batch parity */
     for (int sample = 0; sample < 64; ++sample) {
         uint64_t packed = 0ULL;
         int8_t expected[8];
@@ -1975,9 +1993,27 @@ int silqing_avx512_run_selftest(int verbose) {
             expected[b] = (int8_t)(-val);
             packed |= ((uint64_t)(uint8_t)val << (b * 8));
         }
+        uint64_t swar_checked = 0ULL;
+        if (silqing_swar127_in_domain_u64(packed) != 1) fail = 1;
+        if (silqing_swar127_negate_u64_checked(packed, &swar_checked) != 0) fail = 1;
         const uint64_t swar_res = silqing_swar127_negate_u64(packed);
+        if (swar_res != swar_checked) fail = 1;
         for (int b = 0; b < 8; ++b) {
             if ((int8_t)((swar_res >> (b * 8)) & 0xFFu) != expected[b]) fail = 1;
+        }
+    }
+    /* Out-of-domain SWAR127 negative controls (0x00 borrow, 0x80 INT8_MIN, 0xFF negative byte) */
+    {
+        const uint64_t bad_samples[3] = {
+            0x0101010101010001ULL,
+            0x0101018001010101ULL,
+            0x01010101FF010101ULL,
+        };
+        for (int k = 0; k < 3; ++k) {
+            uint64_t bad_out = 0xDEADBEEFULL;
+            if (silqing_swar127_in_domain_u64(bad_samples[k]) != 0) fail = 1;
+            if (silqing_swar127_negate_u64_checked(bad_samples[k], &bad_out) == 0 || bad_out != 0ULL) fail = 1;
+            if (silqing_swar127_negate_u64(bad_samples[k]) != 0ULL) fail = 1;
         }
     }
     SilqingColdJob cj = {ffn3_w13, ffn3_s13, ffn3_w2, ffn3_s2, 1.0f, 0, 0};
@@ -1987,6 +2023,15 @@ int silqing_avx512_run_selftest(int verbose) {
     cj.w13_ptr = ffn4_w13; cj.w13_sc = ffn4_s13; cj.w2_ptr = ffn4_w2; cj.w2_sc = ffn4_s2; cj.is_45bpw = 1;
     if (silqing_avx512_run_cold_batch(x_test, 1, 1, &cj, y_ffn_8t, &c_st) != 0) fail = 1;
     if (silq_max_ulp_diff(y_ffn_1t, y_ffn_8t, SILQ_HIDDEN_SIZE) != 0ULL) fail = 1;
+    /* Verify run_cold_batch fails closed & zeros output buffer on DED fault (ffn3_w13 still has flipped bit) */
+    SilqingColdJob cj_ded = {ffn3_w13, ffn3_s13, ffn3_w2, ffn3_s2, 1.0f, 0, 0};
+    SilqingSecdedStats c_st_ded = {0u, 0u, 0};
+    for (int i = 0; i < SILQ_HIDDEN_SIZE; ++i) y_ffn_ded[i] = 1.25f;
+    if (silqing_avx512_run_cold_batch(x_test, 1, 1, &cj_ded, y_ffn_ded, &c_st_ded) == 0) fail = 1;
+    if (c_st_ded.safe_halt != 1 || c_st_ded.ded_trapped == 0u) fail = 1;
+    for (int i = 0; i < SILQ_HIDDEN_SIZE; ++i) {
+        if (y_ffn_ded[i] != 0.0f) { fail = 1; break; }
+    }
 
     if (verbose) {
         printf("{\"status\":\"%s\",\"ulp_3125\":%llu,\"fp64_diff_3125\":%.3e,"

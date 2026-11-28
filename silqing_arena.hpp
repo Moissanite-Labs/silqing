@@ -1010,6 +1010,7 @@ inline WatchdogAction evaluate_canary_watchdog(
     uint32_t expected_iris_crc,
     bool check_iris
 ) noexcept {
+    if (canary.poisoned_u32 > 0u) return WatchdogAction::SAFE_HALT_DED_ROLLBACK;
     if (canary.ded_count_u32 > 0u) return WatchdogAction::SAFE_HALT_DED_ROLLBACK;
     if (check_iris && canary.iris_runtime_crc_u32 != expected_iris_crc) {
         return WatchdogAction::SAFE_HALT_DED_ROLLBACK;
@@ -1333,9 +1334,24 @@ inline void apply_riccati_cayley_extrapolation_f32(
     for (size_t i = 0u; i < dim; ++i) h_next_out[i] = h_prev[i] + total_sc * step_vec[i];
 }
 
-// V2 carry-free SWAR two's-complement negation for 8 packed bytes strictly in [1..127]
+// V2 carry-free SWAR two's-complement negation for 8 packed bytes strictly in [1..127] (selftest-contract helper)
+constexpr bool swar127_in_domain_u64(uint64_t packed_bytes) noexcept {
+    return ((packed_bytes & 0x8080808080808080ULL) == 0ULL) &&
+           (((packed_bytes - 0x0101010101010101ULL) & (~packed_bytes) & 0x8080808080808080ULL) == 0ULL);
+}
+
 constexpr uint64_t swar_negate_u64_127(uint64_t packed_bytes) noexcept {
+    if (!swar127_in_domain_u64(packed_bytes)) return 0ULL;
     return (~packed_bytes) + 0x0101010101010101ULL;
+}
+
+constexpr bool swar_negate_u64_127_checked(uint64_t packed_bytes, uint64_t& out) noexcept {
+    if (!swar127_in_domain_u64(packed_bytes)) {
+        out = 0ULL;
+        return false;
+    }
+    out = (~packed_bytes) + 0x0101010101010101ULL;
+    return true;
 }
 
 // V2 ClassLRU 8-tier exponential CRF(half_life=128) weight and decay
@@ -1348,8 +1364,77 @@ constexpr double crf_8tier_mult(uint32_t age_steps) noexcept {
         1.0, 0.7071067811865476, 0.5, 0.3535533905932738,
         0.25, 0.1767766952966369, 0.125, 0.08838834764831845
     };
-    const uint32_t tier = (age_steps >> 4) < 7u ? (age_steps >> 4) : 7u;
+    // 2^(-tier/2) steps: tier = age_steps >> 6 aligns half-life 128 with tier=2 (0.5)
+    const uint32_t tier = (age_steps >> 6) < 7u ? (age_steps >> 6) : 7u;
     return kTiers[tier];
+}
+
+// Non-tautological physical HYST_2 Kirchhoff & arena conservation audit
+template <size_t Layers, size_t Experts>
+inline uint64_t verify_hyst2_kirchhoff_invariants(
+    const bool (&is_hot)[Layers][Experts],
+    const int32_t (&eid_to_slot)[Layers][Experts],
+    const uint16_t (&hot_slot_eid)[Layers][Experts],
+    const uint64_t (&hot_slot_vram_off)[Layers][Experts],
+    const uint64_t (&host_exp_sz)[Layers][Experts],
+    const uint32_t (&hot_cap)[Layers],
+    uint32_t expected_total_hot,
+    uint64_t p4_vram_budget
+) noexcept {
+    uint64_t violations = 0ULL;
+    uint64_t counted_hot = 0ULL;
+    struct VramSpan { uint64_t off; uint64_t end; };
+    std::vector<VramSpan> spans;
+    spans.reserve(expected_total_hot + 16u);
+    for (size_t l = 0u; l < Layers; ++l) {
+        const uint32_t cap = hot_cap[l];
+        if (cap > Experts) {
+            ++violations;
+            continue;
+        }
+        uint32_t layer_hot = 0u;
+        for (size_t e = 0u; e < Experts; ++e) {
+            if (is_hot[l][e]) {
+                ++layer_hot;
+                const int32_t slot = eid_to_slot[l][e];
+                if (slot < 0 || static_cast<uint32_t>(slot) >= cap ||
+                    hot_slot_eid[l][slot] != static_cast<uint16_t>(e)) {
+                    ++violations;
+                }
+            } else if (eid_to_slot[l][e] != -1) {
+                ++violations;
+            }
+        }
+        if (layer_hot != cap) ++violations;
+        for (uint32_t s = 0u; s < cap; ++s) {
+            const uint16_t eid = hot_slot_eid[l][s];
+            if (eid >= Experts || !is_hot[l][eid] || eid_to_slot[l][eid] != static_cast<int32_t>(s)) {
+                ++violations;
+                continue;
+            }
+            const uint64_t sz = host_exp_sz[l][eid];
+            const uint64_t off = hot_slot_vram_off[l][s];
+            if (sz == 0ULL || off > p4_vram_budget || sz > p4_vram_budget - off) {
+                ++violations;
+            } else {
+                spans.push_back({off, off + sz});
+            }
+        }
+        counted_hot += layer_hot;
+    }
+    if (counted_hot != static_cast<uint64_t>(expected_total_hot)) {
+        ++violations;
+    }
+    std::sort(spans.begin(), spans.end(), [](const VramSpan& a, const VramSpan& b) {
+        if (a.off != b.off) return a.off < b.off;
+        return a.end < b.end;
+    });
+    for (size_t i = 1u; i < spans.size(); ++i) {
+        if (spans[i].off < spans[i - 1u].end) {
+            ++violations;
+        }
+    }
+    return violations;
 }
 
 // V2 LoopCD-Hidden pre-coda extrapolation with outlier-channel FP32 guard

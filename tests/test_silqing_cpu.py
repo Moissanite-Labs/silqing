@@ -94,7 +94,19 @@ def canonical_tree_reduce_128_py(xs: list[float]) -> float:
     return f32(f32(warps[0] + warps[1]) + f32(warps[2] + warps[3]))
 
 
+def f32_bits(x: float) -> int:
+    return int(struct.unpack("<I", struct.pack("<f", x))[0])
+
+
+def swar127_in_domain_py(packed_u64: int) -> bool:
+    return ((packed_u64 & 0x8080808080808080) == 0) and (
+        (((packed_u64 - 0x0101010101010101) & (~packed_u64) & 0x8080808080808080) & 0xFFFFFFFFFFFFFFFF) == 0
+    )
+
+
 def swar127_negate_py(packed_u64: int) -> int:
+    if not swar127_in_domain_py(packed_u64):
+        return 0
     return ((~packed_u64) + 0x0101010101010101) & 0xFFFFFFFFFFFFFFFF
 
 
@@ -199,13 +211,17 @@ def main() -> int:
         packed = 0
         for idx_b, bv in enumerate(bvals):
             packed |= (bv & 0xFF) << (8 * idx_b)
+        check_cond(swar127_in_domain_py(packed), "SWAR127 py valid domain", failures)
         neg_py = swar127_negate_py(packed)
         for idx_b, bv in enumerate(bvals):
             got = ctypes.c_int8((neg_py >> (8 * idx_b)) & 0xFF).value
             check_cond(got == -bv, f"SWAR127 py mismatch got={got} exp={-bv}", failures)
+    for bad_packed in (0x0101010101010001, 0x0101018001010101, 0x01010101FF010101):
+        check_cond(not swar127_in_domain_py(bad_packed), f"SWAR127 py rejects {bad_packed:#x}", failures)
+        check_cond(swar127_negate_py(bad_packed) == 0, f"SWAR127 py fails closed {bad_packed:#x}", failures)
 
     crf_decay = math.exp(-math.log(2.0) / 128.0)
-    check_cond(abs(crf_decay ** 128 - 0.5) < 1.0e-12, "ClassLRU CRF(128) exact half-life", failures)
+    check_cond(math.isclose(crf_decay ** 128, 0.5, rel_tol=1.0e-12, abs_tol=1.0e-12), "ClassLRU CRF(128) exact half-life", failures)
 
     # Orthogonal subspace zero-leak double-GS & K>=4 total contraction in pure stdlib
     dim_sub = 64
@@ -244,8 +260,8 @@ def main() -> int:
     rms = math.sqrt(sum(v * v for v in h_cur) / hidden + 1.0e-6)
     lim = 8.0 * rms
     h_out = [h_cur[i] + 0.25 * (0.0 if abs(h_cur[i]) > lim else (h_cur[i] - h_prev[i])) for i in range(hidden)]
-    check_cond(abs(h_out[2027] - 120.0) < 1.0e-5, "LoopCD d_2027 outlier preserved", failures)
-    check_cond(abs(h_out[0] - 2.25) < 1.0e-5, "LoopCD normal channel extrapolated", failures)
+    check_cond(math.isclose(h_out[2027], 120.0, rel_tol=1.0e-6, abs_tol=1.0e-6), "LoopCD d_2027 outlier preserved", failures)
+    check_cond(math.isclose(h_out[0], 2.25, rel_tol=1.0e-6, abs_tol=1.0e-6), "LoopCD normal channel extrapolated", failures)
 
     # 5. Compile AVX-512 C11 Kernel Targets & Execute Runtime Parity When Host CPU Supports AVX-512
     avx_bin = BUILD_DIR / "silqing_avx512_test"
@@ -262,8 +278,12 @@ def main() -> int:
         lib = ctypes.CDLL(str(avx_so))
         lib.silqing_canonical_tree_reduce_128_c.argtypes = [ctypes.POINTER(ctypes.c_float)]
         lib.silqing_canonical_tree_reduce_128_c.restype = ctypes.c_float
+        lib.silqing_swar127_in_domain_u64.argtypes = [ctypes.c_uint64]
+        lib.silqing_swar127_in_domain_u64.restype = ctypes.c_int
         lib.silqing_swar127_negate_u64.argtypes = [ctypes.c_uint64]
         lib.silqing_swar127_negate_u64.restype = ctypes.c_uint64
+        lib.silqing_swar127_negate_u64_checked.argtypes = [ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
+        lib.silqing_swar127_negate_u64_checked.restype = ctypes.c_int
         lib.silqing_avx512_run_selftest.argtypes = [ctypes.c_int]
         lib.silqing_avx512_run_selftest.restype = ctypes.c_int
         lib.silqing_avx512_run_cold_expert_ffn.argtypes = [
@@ -278,21 +298,43 @@ def main() -> int:
         ]
         lib.silqing_avx512_run_cold_batch.restype = ctypes.c_int
 
-        xs_c = (ctypes.c_float * 128)(*xs)
-        c_tree = float(lib.silqing_canonical_tree_reduce_128_c(xs_c))
-        c_bits = struct.unpack("<I", struct.pack("<f", c_tree))[0]
-        py_bits = struct.unpack("<I", struct.pack("<f", py_tree))[0]
-        check_cond(c_bits == py_bits, f"0-ULP tree reduce C11 vs Py: 0x{c_bits:08x} vs 0x{py_bits:08x}", failures)
+        edge_cases = [
+            xs,
+            [-0.0] * 128,
+            [f32(math.ldexp(1.0, -140))] * 128,
+            [f32(rng.uniform(-50.0, 50.0)) if i < 64 else f32(rng.uniform(-1e-6, 1e-6)) for i in range(128)],
+        ]
+        for case_idx, vec in enumerate(edge_cases):
+            vec_c = (ctypes.c_float * 128)(*vec)
+            c_tree = float(lib.silqing_canonical_tree_reduce_128_c(vec_c))
+            py_val = canonical_tree_reduce_128_py(vec)
+            check_cond(
+                f32_bits(c_tree) == f32_bits(py_val),
+                f"0-ULP tree reduce C11 vs Py case={case_idx}: 0x{f32_bits(c_tree):08x} vs 0x{f32_bits(py_val):08x}",
+                failures,
+            )
         check_cond(lib.silqing_avx512_run_selftest(0) == 0, "silqing_avx512_run_selftest", failures)
 
-        # V2 SWAR127 C11 vs Py parity
+        # V2 SWAR127 C11 vs Py parity + negative domain controls
         for _ in range(16):
             bvals = [rng.randint(1, 127) for _ in range(8)]
             packed = 0
             for idx_b, bv in enumerate(bvals):
                 packed |= (bv & 0xFF) << (8 * idx_b)
+            check_cond(lib.silqing_swar127_in_domain_u64(ctypes.c_uint64(packed)) == 1, "SWAR127 valid FFI domain", failures)
+            chk_u64 = ctypes.c_uint64(0)
+            check_cond(lib.silqing_swar127_negate_u64_checked(ctypes.c_uint64(packed), ctypes.byref(chk_u64)) == 0, "SWAR127 checked FFI", failures)
             neg_c = int(lib.silqing_swar127_negate_u64(ctypes.c_uint64(packed)))
-            check_cond(neg_c == swar127_negate_py(packed), "SWAR127 C11 vs Py exact", failures)
+            check_cond(neg_c == swar127_negate_py(packed) and neg_c == int(chk_u64.value), "SWAR127 C11 vs Py exact", failures)
+        for bad_packed in (0x0101010101010001, 0x0101018001010101, 0x01010101FF010101):
+            chk_bad = ctypes.c_uint64(0xDEADBEEF)
+            check_cond(lib.silqing_swar127_in_domain_u64(ctypes.c_uint64(bad_packed)) == 0, f"SWAR127 FFI rejects {bad_packed:#x}", failures)
+            check_cond(lib.silqing_swar127_negate_u64(ctypes.c_uint64(bad_packed)) == 0, f"SWAR127 FFI fails closed {bad_packed:#x}", failures)
+            check_cond(
+                lib.silqing_swar127_negate_u64_checked(ctypes.c_uint64(bad_packed), ctypes.byref(chk_bad)) != 0 and int(chk_bad.value) == 0,
+                f"SWAR127 checked FFI fails closed {bad_packed:#x}",
+                failures,
+            )
 
         # Persistent AVX-512 spin-pool cold_batch parity vs 1-thread reference (nj=1 split-row & nj=4 steal)
         w13_n_u64 = 2 * inter * (hidden // 32) * 2
@@ -334,8 +376,13 @@ def main() -> int:
             for j in range(nj):
                 tok = j % 4
                 base = tok * hidden
-                max_diff = max(abs(out_y[base + d] - f32(ref_y[base + d] * f32(0.75))) for d in range(hidden))
-                check_cond(max_diff == 0.0, f"cold_batch nj={nj} tok={tok} 0-ULP diff={max_diff}", failures)
+                bit_diffs = sum(
+                    1
+                    for d in range(hidden)
+                    if not math.isfinite(out_y[base + d])
+                    or f32_bits(out_y[base + d]) != f32_bits(ref_y[base + d] * f32(0.75))
+                )
+                check_cond(bit_diffs == 0, f"cold_batch nj={nj} tok={tok} 0-ULP bit_diffs={bit_diffs}", failures)
 
         # Negative control: inject DED 2-bit fault into w13_u64[0] -> must fail-closed & zero output
         w13_u64[0] ^= (1 << 4) | (1 << 8)

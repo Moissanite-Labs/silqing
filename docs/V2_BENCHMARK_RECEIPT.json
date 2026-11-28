@@ -1,7 +1,7 @@
 {
   "schema": "silqing.v2.benchmark_receipt",
   "release_status": "V2_INDEPENDENT_2CLI_AUDIT_IN_PROGRESS",
-  "audit_note": "Silqing V2 release — independent multi-architecture 2-CLI audit in progress.",
+  "audit_note": "Silqing V2 release — R2 CPU/SASS remediation applied across C++/CUDA/AVX-512; single post-release live GPU re-check pending for real 1-pass KV-collapse A/B, multi-seq_pos B=16/B=2 parity, per-split HYST-2 reset, and admission-filtered LRU chatter_cut.",
   "upstream_model": "thinkingmachines/Inkling-2-Mini",
   "upstream_license": "apache-2.0",
   "huggingface_repo": "https://huggingface.co/ahrazzle/Silqing",
@@ -16,6 +16,7 @@
     "arch": "sm_86",
     "main_kernels": 39,
     "bench_kernel_entries": 135,
+    "shared_so_kernel_entries": 135,
     "max_regs": 48,
     "stack_bytes": 0,
     "spill_bytes": 0,
@@ -31,7 +32,9 @@
     "b16_cos_sim_min": 0.9999998807907104,
     "b16_top1_matches": 16,
     "b16_top1_total": 16,
-    "loop_collapse_parity_err": 0.0,
+    "b16_parity_seq_pos_scope": "seq_pos=0 in prior GPU snapshot; multi-seq_pos B=16 and B=2(seq_pos=0..259) harness added in R2 for next GPU run",
+    "loop_collapse_parity_err": null,
+    "loop_collapse_parity_status": "UNVERIFIED_PENDING_POST_R2_GPU_RERUN",
     "vram_used_bytes": 6634274816,
     "vram_used_gib": 6.179,
     "dyn_vram_delta_bytes_1k": 0,
@@ -47,7 +50,8 @@
     "q_keep_qr_orth_err": 5.101343902857991e-09
   },
   "cache_and_prefetch_b1_k3": {
-    "policy": "ClassLRU CRF(128) + cpu_share + Monna 2^7 ultrametric slabs",
+    "policy": "ClassLRU CRF(128) (8-tier age_steps>>6) + cpu_share + Monna 2^7 ultrametric slabs",
+    "chatter_cut_denominator_scope": "Prior GPU run measured 0.974011 against 1-hit unfiltered lru_swaps (23,972) with warm cross-split cache state; R2 adds admission-filtered lru_filtered_swaps, physical Kirchhoff invariant auditing, and silqing_engine_reset_hyst2() for next GPU run",
     "hyst2_hit_rate": 0.945891,
     "hyst2_chatter_cut_frac": 0.974011,
     "hyst_hits": 363222,

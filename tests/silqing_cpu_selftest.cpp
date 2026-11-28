@@ -122,14 +122,30 @@ int main() {
         chk(ball_counts[b] == 8u, "monna_ball_idx 8 experts per dyadic ball");
     }
 
-    // 5. ClassLRU / HYST_2 Kirchhoff Flow Conservation
+    // 5. Non-tautological ClassLRU / HYST_2 Kirchhoff & arena conservation check (+ negative corruption test)
     {
         uint32_t hot_count = 0u;
         for (const auto& ex : experts) hot_count += ex.is_hot_vram;
         chk(hot_count == hdr.hot_expert_slots, "HYST_2 hot slot tally exact");
-        const int64_t evictions = 12, promotions = 12;
-        chk((static_cast<int64_t>(hot_count) + promotions - evictions) == static_cast<int64_t>(hdr.hot_expert_slots),
-            "HYST_2 Kirchhoff flow conservation == 0");
+
+        bool ih[2][4]{};
+        int32_t e2s[2][4] = {{-1, -1, -1, -1}, {-1, -1, -1, -1}};
+        uint16_t s2e[2][4]{};
+        uint64_t voff[2][4]{};
+        uint64_t esz[2][4] = {{100ULL, 100ULL, 100ULL, 100ULL}, {200ULL, 200ULL, 200ULL, 200ULL}};
+        uint32_t hcap[2] = {2u, 1u};
+        ih[0][0] = true; ih[0][2] = true; e2s[0][0] = 0; e2s[0][2] = 1;
+        s2e[0][0] = 0u; s2e[0][1] = 2u; voff[0][0] = 0ULL; voff[0][1] = 100ULL;
+        ih[1][3] = true; e2s[1][3] = 0; s2e[1][0] = 3u; voff[1][0] = 200ULL;
+        chk(verify_hyst2_kirchhoff_invariants(ih, e2s, s2e, voff, esz, hcap, 3u, 400ULL) == 0ULL,
+            "HYST_2 Kirchhoff invariants valid bijection & disjoint arena");
+        voff[1][0] = 150ULL;
+        chk(verify_hyst2_kirchhoff_invariants(ih, e2s, s2e, voff, esz, hcap, 3u, 400ULL) > 0ULL,
+            "HYST_2 Kirchhoff invariants catch overlapping VRAM spans");
+        voff[1][0] = 200ULL;
+        e2s[0][2] = -1;
+        chk(verify_hyst2_kirchhoff_invariants(ih, e2s, s2e, voff, esz, hcap, 3u, 400ULL) > 0ULL,
+            "HYST_2 Kirchhoff invariants catch broken bijection");
     }
 
     // 6. 8x8 Woodbury-Cayley Inverse & Transform Parity vs FP64 Reference
@@ -210,7 +226,7 @@ int main() {
     chk(dispatch_cold_to_avx512(2u, true), "B=2 L20..23 4.5bpw -> AVX-512");
     chk(!dispatch_cold_to_avx512(3u, true), "B=3 L20..23 4.5bpw -> GPU MMA");
 
-    // 9. V2 Contracts: SWAR127, ClassLRU CRF(128), LoopCD-Hidden d_2027 Guard, Double-GS Riccati
+    // 9. V2 Contracts: SWAR127, ClassLRU CRF(128), Watchdog, LoopCD-Hidden d_2027 Guard, Double-GS Riccati
     {
         for (int sample = 0; sample < 64; ++sample) {
             uint64_t packed = 0ULL;
@@ -218,15 +234,47 @@ int main() {
                 const uint8_t v = static_cast<uint8_t>(1u + (splitmix64_cpu(rng) % 127ULL));
                 packed |= (static_cast<uint64_t>(v) << (8 * b));
             }
+            uint64_t neg_chk = 0ULL;
+            chk(swar127_in_domain_u64(packed), "SWAR127 valid domain check");
+            chk(swar_negate_u64_127_checked(packed, neg_chk), "SWAR127 checked valid");
             const uint64_t neg = swar_negate_u64_127(packed);
+            chk(neg == neg_chk, "SWAR127 checked == unchecked");
             for (int b = 0; b < 8; ++b) {
                 const uint8_t orig = static_cast<uint8_t>((packed >> (8 * b)) & 0xFFu);
                 const uint8_t got  = static_cast<uint8_t>((neg >> (8 * b)) & 0xFFu);
                 chk(static_cast<uint8_t>(orig + got) == 0u, "SWAR127 byte two's complement exact");
             }
         }
+        const uint64_t bad_swar[3] = {0x0101010101010001ULL, 0x0101018001010101ULL, 0x01010101FF010101ULL};
+        for (uint64_t bw : bad_swar) {
+            uint64_t bad_out = 0xDEADBEEFULL;
+            chk(!swar127_in_domain_u64(bw), "SWAR127 rejects out-of-domain sample");
+            chk(!swar_negate_u64_127_checked(bw, bad_out) && bad_out == 0ULL, "SWAR127 checked fails closed");
+            chk(swar_negate_u64_127(bw) == 0ULL, "SWAR127 fails closed to 0");
+        }
         chk(std::fabs(crf_decay_rate(128u) - std::exp(-std::log(2.0) / 128.0)) < 1.0e-12, "ClassLRU CRF(128) decay exact");
-        chk(crf_8tier_mult(0u) == 1.0 && crf_8tier_mult(16u) < 0.71 && crf_8tier_mult(128u) < 0.09, "ClassLRU 8-tier curve monotonic");
+        chk(crf_8tier_mult(0u) == 1.0 && std::fabs(crf_8tier_mult(128u) - 0.5) < 1.0e-12 &&
+            std::fabs(crf_8tier_mult(256u) - 0.25) < 1.0e-12 && crf_8tier_mult(512u) < 0.09,
+            "ClassLRU 8-tier curve half_life=128 exact & monotonic");
+
+        // Watchdog traps poisoned_u32 / ded / iris / refusal strictly
+        {
+            HoloSphereRazorCanary64 c_clean{};
+            c_clean.iris_runtime_crc_u32 = 0x12345678u;
+            chk(evaluate_canary_watchdog(c_clean, 0x12345678u, true) == WatchdogAction::CONTINUE, "Watchdog clean passes");
+            HoloSphereRazorCanary64 c_pois = c_clean;
+            c_pois.poisoned_u32 = 1u;
+            chk(evaluate_canary_watchdog(c_pois, 0x12345678u, true) == WatchdogAction::SAFE_HALT_DED_ROLLBACK, "Watchdog traps poisoned_u32");
+            HoloSphereRazorCanary64 c_ded = c_clean;
+            c_ded.ded_count_u32 = 1u;
+            chk(evaluate_canary_watchdog(c_ded, 0x12345678u, true) == WatchdogAction::SAFE_HALT_DED_ROLLBACK, "Watchdog traps DED");
+            HoloSphereRazorCanary64 c_iris = c_clean;
+            c_iris.iris_runtime_crc_u32 = 0xDEAD0001u;
+            chk(evaluate_canary_watchdog(c_iris, 0x12345678u, true) == WatchdogAction::SAFE_HALT_DED_ROLLBACK, "Watchdog traps IRIS CRC mismatch");
+            HoloSphereRazorCanary64 c_ref = c_clean;
+            c_ref.refusal_work_count_u32 = 1u;
+            chk(evaluate_canary_watchdog(c_ref, 0x12345678u, true) == WatchdogAction::REFUSAL_WORK_EXHAUSTED, "Watchdog reports refusal work exhausted");
+        }
 
         std::vector<float> hp(HIDDEN_SIZE, 1.0f), hc(HIDDEN_SIZE, 2.0f), ho(HIDDEN_SIZE, 0.0f);
         hc[2027] = 120.0f;

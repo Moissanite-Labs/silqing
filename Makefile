@@ -40,22 +40,24 @@ compile-cuda: $(BUILD_DIR) compile-avx512
 	CUDA_VISIBLE_DEVICES="" $(NVCC) $(CUDA_ARCH) -O3 -std=c++20 -Xcompiler $(HOST_WARN),-pthread /tmp/silqing_build/silqing_bench_sm86.o /tmp/silqing_build/silqing_avx512.o -lm -ldl -lpthread -o /tmp/silqing_build/silqing_bench_sm86
 
 compile-shared: $(BUILD_DIR) compile-avx512
-	CUDA_VISIBLE_DEVICES="" $(NVCC) $(CUDA_ARCH) -O3 -std=c++20 -Xcompiler -fPIC,$(HOST_WARN),-pthread -shared -DSILQING_SHARED_LIB -I. silqing_bench_sm86.cu /tmp/silqing_build/silqing_avx512.o -lm -ldl -lpthread -o /tmp/silqing_build/libsilqing.so
+	CUDA_VISIBLE_DEVICES="" $(NVCC) $(NVCC_FLAGS),-fPIC,-pthread -shared -DSILQING_SHARED_LIB -I. silqing_bench_sm86.cu /tmp/silqing_build/silqing_avx512.o -lm -ldl -lpthread -o /tmp/silqing_build/libsilqing.so 2> /tmp/silqing_build/ptxas_shared.log
 
-audit-sass: compile-cuda
+audit-sass: compile-cuda compile-shared
 	CUDA_VISIBLE_DEVICES="" $(CUOBJDUMP) --dump-sass /tmp/silqing_build/silqing_kernels_sm86.o > /tmp/silqing_build/silqing_kernels_sm86.sass
 	CUDA_VISIBLE_DEVICES="" $(CUOBJDUMP) --dump-sass /tmp/silqing_build/silqing_bench_sm86.o > /tmp/silqing_build/silqing_bench_sm86.sass
+	CUDA_VISIBLE_DEVICES="" $(CUOBJDUMP) --dump-sass /tmp/silqing_build/libsilqing.so > /tmp/silqing_build/silqing_shared_sm86.sass
 	@cat /tmp/silqing_build/ptxas_kernels.log
 	@cat /tmp/silqing_build/ptxas_bench.log
-	@if grep -E '([1-9][0-9]* bytes stack frame|[1-9][0-9]* bytes spill stores|[1-9][0-9]* bytes spill loads)' /tmp/silqing_build/ptxas_kernels.log /tmp/silqing_build/ptxas_bench.log; then \
+	@cat /tmp/silqing_build/ptxas_shared.log
+	@if grep -E '([1-9][0-9]* bytes stack frame|[1-9][0-9]* bytes spill stores|[1-9][0-9]* bytes spill loads)' /tmp/silqing_build/ptxas_kernels.log /tmp/silqing_build/ptxas_bench.log /tmp/silqing_build/ptxas_shared.log; then \
 		echo "ERROR: non-zero stack frame or register spill detected" >&2; \
 		exit 1; \
 	fi
-	@if grep -E '\b(LDL|STL)(\.[A-Z0-9]+)?\b' /tmp/silqing_build/silqing_kernels_sm86.sass /tmp/silqing_build/silqing_bench_sm86.sass; then \
+	@if grep -E '\b(LDL|STL)(\.[A-Z0-9]+)?\b' /tmp/silqing_build/silqing_kernels_sm86.sass /tmp/silqing_build/silqing_bench_sm86.sass /tmp/silqing_build/silqing_shared_sm86.sass; then \
 		echo "ERROR: local memory instruction LDL/STL detected in SASS" >&2; \
 		exit 1; \
 	fi
-	@$(PYTHON) -I -B -c 'import re, sys; files = sys.argv[1:]; regs = [int(m.group(1)) for p in files for m in re.finditer(r"Used\s+(\d+)\s+registers", open(p, encoding="utf-8").read())]; bad = [r for r in regs if r > 48]; (print(f"PTXAS_REGS_CHECK_PASS count={len(regs)} max={max(regs)}") if regs and not bad else sys.exit(f"ERROR: registers > 48: {bad}"))' /tmp/silqing_build/ptxas_kernels.log /tmp/silqing_build/ptxas_bench.log
+	@$(PYTHON) -I -B -c 'import re, sys; files = sys.argv[1:]; regs = [int(m.group(1)) for p in files for m in re.finditer(r"Used\s+(\d+)\s+registers", open(p, encoding="utf-8").read())]; bad = [r for r in regs if r > 48]; (print(f"PTXAS_REGS_CHECK_PASS count={len(regs)} max={max(regs)}") if regs and not bad else sys.exit(f"ERROR: registers > 48: {bad}"))' /tmp/silqing_build/ptxas_kernels.log /tmp/silqing_build/ptxas_bench.log /tmp/silqing_build/ptxas_shared.log
 	@echo "ZERO_SPILL_SASS_AUDIT_PASS=1"
 
 test-cpu: compile-cpu compile-avx512
@@ -73,6 +75,8 @@ clean:
 	      /tmp/silqing_build/libsilqing.so \
 	      /tmp/silqing_build/ptxas_kernels.log \
 	      /tmp/silqing_build/ptxas_bench.log \
+	      /tmp/silqing_build/ptxas_shared.log \
 	      /tmp/silqing_build/silqing_kernels_sm86.sass \
-	      /tmp/silqing_build/silqing_bench_sm86.sass
+	      /tmp/silqing_build/silqing_bench_sm86.sass \
+	      /tmp/silqing_build/silqing_shared_sm86.sass
 	@rmdir /tmp/silqing_build 2>/dev/null || true

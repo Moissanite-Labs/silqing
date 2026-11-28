@@ -65,6 +65,16 @@ def check_receipt_and_hygiene() -> dict[str, Any]:
     _require(receipt.get("energy_disclaimer") == ENERGY_DISCLAIMER, "BAD_DISCLAIMER", "Missing disclaimer")
     _require(receipt.get("artifact", {}).get("slqi_sha256") == EXPECTED_SLQI_SHA256, "BAD_SLQI_SHA", "SHA256 mismatch")
     _require(receipt.get("artifact", {}).get("slqi_bytes") == EXPECTED_SLQI_BYTES, "BAD_SLQI_BYTES", "Byte count mismatch")
+    parity_r = receipt.get("parity_and_safety", {})
+    _require(
+        "loop_collapse_parity_err" in parity_r and parity_r.get("loop_collapse_parity_err") is None,
+        "BAD_COLLAPSE_PARITY_SCOPE",
+        "loop_collapse_parity_err must remain null until post-R2 live GPU A/B re-check",
+    )
+    ric = receipt.get("riccati_loopcd_and_adaptive", receipt.get("riccati_loopcd_adaptive", {}))
+    base_gsm = float(ric.get("base_nll_anchors", {}).get("gsm8k", 0.0))
+    k4_gsm = float(ric.get("k4_gsm8k_nll", 0.0))
+    _require(k4_gsm > base_gsm > 0.0, "BAD_GSM_INEQUALITY", f"Expected k4_gsm8k_nll > baseline, got {k4_gsm} vs {base_gsm}")
 
     readme_path = REPO_ROOT / "README.md"
     _require(readme_path.is_file(), "MISSING_README", "Missing README.md")
@@ -123,14 +133,20 @@ def run_cuda_audit() -> dict[str, Any]:
         r"\nptxas info\s+: Used (\d+) registers"
     )
     entries = []
-    for log_name in ("ptxas_kernels.log", "ptxas_bench.log"):
+    for log_name in ("ptxas_kernels.log", "ptxas_bench.log", "ptxas_shared.log"):
         log_txt = (BUILD_DIR / log_name).read_text(encoding="utf-8")
-        entries.extend(pat.findall(log_txt))
-    _require(len(entries) >= 39, "KERNEL_COUNT", f"Expected >= 39 ptxas kernel entries, got {len(entries)}")
+        raw_hdrs = re.findall(r"Function properties for [^\n]+", log_txt)
+        parsed = pat.findall(log_txt)
+        _require(len(parsed) == len(raw_hdrs), "PTX_PARSE_INCOMPLETE", f"{log_name}: parsed={len(parsed)} raw={len(raw_hdrs)}")
+        entries.extend(parsed)
+    _require(len(entries) >= 39 + 135 + 135, "KERNEL_COUNT", f"Expected >= 309 ptxas kernel entries across kernels/bench/shared, got {len(entries)}")
     max_regs = max(int(e[4]) for e in entries)
     max_stack = max(int(e[1]) for e in entries)
     spill = sum(int(e[2]) + int(e[3]) for e in entries)
     _require(max_regs <= 48 and max_stack == 0 and spill == 0, "SPILL_OR_REGS", f"regs={max_regs} stack={max_stack} spill={spill}")
+    for sname in ("silqing_kernels_sm86.sass", "silqing_bench_sm86.sass", "silqing_shared_sm86.sass"):
+        stxt = (BUILD_DIR / sname).read_text(encoding="utf-8", errors="replace")
+        _require(not re.search(r"\b(LDL|STL)(\.[A-Z0-9]+)?\b", stxt), "SASS_LDL_STL", f"LDL/STL found in {sname}")
     return {
         "mode": "audit-cuda",
         "status": "PASS",
