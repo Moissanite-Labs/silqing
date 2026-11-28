@@ -1,5 +1,5 @@
 /*
- * Silqing V1: Bare-Metal C11 Intel i9-11900H AVX-512 Cold-Expert Kernel.
+ * Silqing V2: Bare-Metal C11 Intel i9-11900H AVX-512 Cold-Expert Kernel.
  *
  * Implements:
  *   - Exact A_16 Block-H4 3.125 bpw (50 B / 128 w: 48 B 3-bit bit-planed + 2 B FP16 scale)
@@ -149,10 +149,55 @@ float silqing_canonical_tree_reduce_128_c(const float* xs) {
 }
 
 /* Exact H_4 + 22-bit radix-128 3-limb activation quantizer matching GPU warp_quant22_smem_write */
-void silqing_quant_act22_h4_c(const float* x, int in_dim, SilqingActQ22* out) {
-    out->in_dim = in_dim;
-    const int n_grp32 = in_dim >> 5;
-    for (int g = 0; g < n_grp32; ++g) {
+static inline void silq_quant_act22_h4_groups(const float* x, int g0, int g1, SilqingActQ22* out) {
+    const __m512i zero_i = _mm512_setzero_si512();
+    const __m512i c8192  = _mm512_set1_epi32(8192);
+    const __m512i c64    = _mm512_set1_epi32(64);
+    const __m512i s14    = _mm512_set1_epi32(16384);
+    const __m512i s7     = _mm512_set1_epi32(128);
+    for (int g = g0; g < g1; ++g) {
+        const float* xg = x + g * 32;
+        float h4x[32] __attribute__((aligned(64)));
+        for (int b = 0; b < 32; b += 4) {
+            const float v0 = xg[b + 0], v1 = xg[b + 1], v2 = xg[b + 2], v3 = xg[b + 3];
+            const float s01 = v0 + v1, d01 = v0 - v1, s23 = v2 + v3, d23 = v2 - v3;
+            h4x[b + 0] = 0.5f * (s01 + s23);
+            h4x[b + 1] = 0.5f * (d01 + d23);
+            h4x[b + 2] = 0.5f * (s01 - s23);
+            h4x[b + 3] = 0.5f * (d01 - d23);
+        }
+        const __m512 vh0 = _mm512_load_ps(h4x + 0);
+        const __m512 vh1 = _mm512_load_ps(h4x + 16);
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_abs_ps(vh0), _mm512_abs_ps(vh1)));
+        const float sc = fmaxf(amax / 2064384.0f, 1.0e-12f);
+        out->x_sc[g] = sc;
+        const __m512 vsc = _mm512_set1_ps(sc);
+        const __m512i qv0 = _mm512_cvt_roundps_epi32(_mm512_div_ps(vh0, vsc), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        const __m512i qv1 = _mm512_cvt_roundps_epi32(_mm512_div_ps(vh1, vsc), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        out->x_sumq[g] = _mm512_reduce_add_epi32(_mm512_add_epi32(qv0, qv1));
+
+        for (int half = 0; half < 2; ++half) {
+            const __m512i q = (half == 0) ? qv0 : qv1;
+            const __mmask16 pos_q = _mm512_cmpge_epi32_mask(q, zero_i);
+            const __m512i abs_q = _mm512_abs_epi32(q);
+            const __m512i hi_m  = _mm512_srai_epi32(_mm512_add_epi32(abs_q, c8192), 14);
+            const __m512i q_hi  = _mm512_mask_sub_epi32(hi_m, (__mmask16)(~pos_q), zero_i, hi_m);
+            const __m512i r1    = _mm512_sub_epi32(q, _mm512_mullo_epi32(q_hi, s14));
+            const __mmask16 pos_r = _mm512_cmpge_epi32_mask(r1, zero_i);
+            const __m512i abs_r = _mm512_abs_epi32(r1);
+            const __m512i md_m  = _mm512_srai_epi32(_mm512_add_epi32(abs_r, c64), 7);
+            const __m512i q_md  = _mm512_mask_sub_epi32(md_m, (__mmask16)(~pos_r), zero_i, md_m);
+            const __m512i q_lo  = _mm512_sub_epi32(r1, _mm512_mullo_epi32(q_md, s7));
+            const int dst = g * 32 + half * 16;
+            _mm_storeu_si128((__m128i*)(out->x_hi + dst), _mm512_cvtepi32_epi8(q_hi));
+            _mm_storeu_si128((__m128i*)(out->x_md + dst), _mm512_cvtepi32_epi8(q_md));
+            _mm_storeu_si128((__m128i*)(out->x_lo + dst), _mm512_cvtepi32_epi8(q_lo));
+        }
+    }
+}
+
+static inline void silqing_quant_act22_h4_c_groups(const float* x, int g0, int g1, SilqingActQ22* out) {
+    for (int g = g0; g < g1; ++g) {
         float h4x[32];
         float amax = 0.0f;
         const float* xg = x + g * 32;
@@ -188,6 +233,12 @@ void silqing_quant_act22_h4_c(const float* x, int in_dim, SilqingActQ22* out) {
         out->x_sumq[g] = qsum;
     }
 }
+
+void silqing_quant_act22_h4_c(const float* x, int in_dim, SilqingActQ22* out) {
+    out->in_dim = in_dim;
+    silqing_quant_act22_h4_c_groups(x, 0, in_dim >> 5, out);
+}
+
 
 static inline void silq_heal_p0_128(
     uint8_t p0[16],
@@ -254,7 +305,17 @@ static inline __m512i silq_dpbusd_u8_s8(__m512i acc, __m512i u_u8, __m512i x_s8)
 
 /* Vectorized 8-block [16,11,4] SECDED check across 16 bytes of p0 (bit-0 plane of 128 weights) */
 static inline uint32_t silq_check_p0_avx512(const uint8_t* p0_16) {
-#ifdef __AVX512VPOPCNTDQ__
+#if 0
+    const __m128i raw16 = _mm_loadu_si128((const __m128i*)(const void*)p0_16);
+    const __m128i one16 = _mm_set1_epi16(1);
+    const __m128i c0 = _mm_popcnt_epi16(raw16);
+    const __m128i c1 = _mm_popcnt_epi16(_mm_and_si128(raw16, _mm_set1_epi16((short)0xAAAA)));
+    const __m128i c2 = _mm_popcnt_epi16(_mm_and_si128(raw16, _mm_set1_epi16((short)0xCCCC)));
+    const __m128i c3 = _mm_popcnt_epi16(_mm_and_si128(raw16, _mm_set1_epi16((short)0xF0F0)));
+    const __m128i c4 = _mm_popcnt_epi16(_mm_and_si128(raw16, _mm_set1_epi16((short)0xFF00)));
+    const __m128i any = _mm_or_si128(_mm_or_si128(_mm_or_si128(c0, c1), _mm_or_si128(c2, c3)), c4);
+    return (uint32_t)_mm_test_epi16_mask(any, one16);
+#elif defined(__AVX512VPOPCNTDQ__)
     const __m128i raw16 = _mm_loadu_si128((const __m128i*)(const void*)p0_16);
     const __m512i blk8  = _mm512_cvtepu16_epi64(raw16);
     const __m512i one64 = _mm512_set1_epi64(1LL);
@@ -274,6 +335,11 @@ static inline uint32_t silq_check_p0_avx512(const uint8_t* p0_16) {
     }
     return m;
 #endif
+}
+
+/* Carry-free [1..127] SWAR bytewise two's-complement negation across 8 lanes */
+uint64_t silqing_swar127_negate_u64(uint64_t x) {
+    return (~x) + 0x0101010101010101ULL;
 }
 
 /* Vectorized 8-codeword [16,11,4] SECDED check across 8 uint64_t (4 groups of 32 weights = 4.5 bpw) */
@@ -300,7 +366,7 @@ static inline uint32_t silq_check_w64x8_avx512(__m512i raw) {
 #endif
 }
 
-/* Fast exact 4-subgroup horizontal reduction of (dh << 14) + (dm << 7) + dl across two 512-bit vectors -> 4 x int32 */
+/* Fast single-cycle unpack/add 4-subgroup horizontal reduction (zero slow hadd!) -> 4 x int32 */
 static inline __m128i silq_reduce4_dp_pair(
     __m512i dh0, __m512i dm0, __m512i dl0,
     __m512i dh1, __m512i dm1, __m512i dl1
@@ -311,10 +377,11 @@ static inline __m128i silq_reduce4_dp_pair(
     const __m256i b  = _mm512_extracti64x4_epi64(t0, 1);
     const __m256i c  = _mm512_castsi512_si256(t1);
     const __m256i d  = _mm512_extracti64x4_epi64(t1, 1);
-    const __m256i ab = _mm256_hadd_epi32(a, b);
-    const __m256i cd = _mm256_hadd_epi32(c, d);
-    const __m256i abcd = _mm256_hadd_epi32(ab, cd);
-    return _mm_add_epi32(_mm256_castsi256_si128(abcd), _mm256_extracti128_si256(abcd, 1));
+    const __m256i ab4 = _mm256_add_epi32(_mm256_unpacklo_epi32(a, b), _mm256_unpackhi_epi32(a, b));
+    const __m256i cd4 = _mm256_add_epi32(_mm256_unpacklo_epi32(c, d), _mm256_unpackhi_epi32(c, d));
+    const __m128i ab128 = _mm_add_epi32(_mm256_castsi256_si128(ab4), _mm256_extracti128_si256(ab4, 1));
+    const __m128i cd128 = _mm_add_epi32(_mm256_castsi256_si128(cd4), _mm256_extracti128_si256(cd4, 1));
+    return _mm_add_epi32(_mm_unpacklo_epi64(ab128, cd128), _mm_unpackhi_epi64(ab128, cd128));
 }
 
 /* Exact 0-ULP AVX-512 canonical warp butterfly reduction matching silqing_canonical_tree_reduce_128_c (<= 96 groups) */
@@ -1056,7 +1123,7 @@ int silqing_avx512_run_cold_expert_ffn(
     return 0;
 }
 
-/* Stage-2 persistent lock-free hybrid spin/condvar 8-core AVX-512 cold batch pool */
+/* Persistent lock-free hybrid spin/condvar 8-core AVX-512 cold batch pool */
 typedef struct {
     const void*     w13_ptr;
     const uint16_t* w13_sc;
@@ -1099,6 +1166,7 @@ typedef struct {
     const int*      active_toks;
     int             n_active_toks;
     float*          y_accum_batch;
+    int             skip_tok_quant;
 
     SilqingActQ22*  tok_acts;  /* [SILQ_MAX_BATCH_TOKENS] */
     float*          gu_split;  /* [SILQ_MOE_INTER * 2] for mode 1 */
@@ -1147,12 +1215,14 @@ static void silq_pool_run_slice(int tid) {
         }
     } else if (mode == 7) {
         int my_phase = 0;
-        if (p->n_active_toks > 1) {
+        if (!p->skip_tok_quant && p->n_active_toks > 1) {
             for (int idx = tid; idx < p->n_active_toks; idx += SILQ_POOL_THREADS) {
                 const int tok = p->active_toks[idx];
-                silqing_quant_act22_h4_c(
+                p->tok_acts[tok].in_dim = SILQ_HIDDEN_SIZE;
+                silq_quant_act22_h4_groups(
                     p->x_batch + (size_t)tok * (size_t)SILQ_HIDDEN_SIZE,
-                    SILQ_HIDDEN_SIZE,
+                    0,
+                    SILQ_HIDDEN_SIZE >> 5,
                     &p->tok_acts[tok]
                 );
             }
@@ -1176,7 +1246,7 @@ static void silq_pool_run_slice(int tid) {
                     silqing_avx512_gemv_3125bpw_rows(ax, (const uint8_t*)jb0->w13_ptr, jb0->w13_sc, gu_base, 0, 2 * SILQ_MOE_INTER, st);
                 }
                 for (int d = 0; d < SILQ_MOE_INTER; ++d) mid_base[d] = silq_softcapped_swiglu_f32(gu_base[d], gu_base[SILQ_MOE_INTER + d]);
-                silqing_quant_act22_h4_c(mid_base, SILQ_MOE_INTER, act2_base);
+                act2_base->in_dim = SILQ_MOE_INTER; silq_quant_act22_h4_groups(mid_base, 0, SILQ_MOE_INTER >> 5, act2_base);
                 float* yj = p->y_jobs + (size_t)j0 * (size_t)SILQ_HIDDEN_SIZE;
                 if (jb0->is_45bpw) {
                     silqing_avx512_gemv_45bpw_rows(act2_base, (const uint64_t*)jb0->w2_ptr, jb0->w2_sc, yj, 0, SILQ_HIDDEN_SIZE, st);
@@ -1197,7 +1267,7 @@ static void silq_pool_run_slice(int tid) {
             }
             if (rs_idx < p->n_groups) silq_local_barrier(p, &my_phase);
         }
-        /* Phase B: 8-core batched row-parallel across ALL remaining groups with ONLY 2 barriers total */
+        /* Phase B: 8-core batched row-parallel across ALL remaining groups with parallel Stage B2 */
         if (rs_idx < p->n_groups) {
             const int r13_per = (2 * SILQ_MOE_INTER) / SILQ_POOL_THREADS;
             const int r13_0 = tid * r13_per, r13_1 = (tid == SILQ_POOL_THREADS - 1) ? (2 * SILQ_MOE_INTER) : (r13_0 + r13_per);
@@ -1231,20 +1301,39 @@ static void silq_pool_run_slice(int tid) {
                 }
             }
             silq_local_barrier(p, &my_phase);
-            /* Stage B2: parallel SwiGLU + quant_act22 across all remaining jobs */
-            int rem_idx = 0;
-            for (int g = rs_idx; g < p->n_groups; ++g) {
-                const int j0 = p->grp_start[g];
-                const int k_cnt = p->grp_cnt[g];
-                for (int t = 0; t < k_cnt; ++t) {
-                    if ((rem_idx++ & (SILQ_POOL_THREADS - 1)) == tid) {
-                        const int j = j0 + t;
-                        const float* gt = p->priv_gu + (size_t)j * (size_t)(2 * SILQ_MOE_INTER);
-                        float* mt = p->priv_mid + (size_t)j * (size_t)SILQ_MOE_INTER;
-                        for (int d = 0; d < SILQ_MOE_INTER; ++d) {
-                            mt[d] = silq_softcapped_swiglu_f32(gt[d], gt[SILQ_MOE_INTER + d]);
+            /* Stage B2: parallel SwiGLU + quant_act22 across all remaining jobs (zero false sharing) */
+            if (p->n_groups - rs_idx == 1 && p->grp_cnt[rs_idx] == 1) {
+                const int j = p->grp_start[rs_idx];
+                const float* gt = p->priv_gu + (size_t)j * (size_t)(2 * SILQ_MOE_INTER);
+                float* mt = p->priv_mid + (size_t)j * (size_t)SILQ_MOE_INTER;
+                const int ng_mid = SILQ_MOE_INTER >> 5;
+                const int g0 = (tid * ng_mid) / SILQ_POOL_THREADS;
+                const int g1 = ((tid + 1) * ng_mid) / SILQ_POOL_THREADS;
+                for (int d = g0 * 32; d < g1 * 32; ++d) {
+                    mt[d] = silq_softcapped_swiglu_f32(gt[d], gt[SILQ_MOE_INTER + d]);
+                }
+                if (tid == 0) p->priv_act2[j].in_dim = SILQ_MOE_INTER;
+                silqing_quant_act22_h4_c_groups(mt, g0, g1, &p->priv_act2[j]);
+            } else {
+                int rem_idx = 0;
+                for (int g = rs_idx; g < p->n_groups; ++g) {
+                    const int j0 = p->grp_start[g];
+                    const int k_cnt = p->grp_cnt[g];
+                    for (int t = 0; t < k_cnt; ++t) {
+                        if ((rem_idx++ & (SILQ_POOL_THREADS - 1)) == tid) {
+                            const int j = j0 + t;
+                            const float* gt = p->priv_gu + (size_t)j * (size_t)(2 * SILQ_MOE_INTER);
+                            float* mt = p->priv_mid + (size_t)j * (size_t)SILQ_MOE_INTER;
+                            for (int d = 0; d < SILQ_MOE_INTER; ++d) {
+                                mt[d] = silq_softcapped_swiglu_f32(gt[d], gt[SILQ_MOE_INTER + d]);
+                            }
+                            if (p->n_active_toks > 1) {
+                                p->priv_act2[j].in_dim = SILQ_MOE_INTER;
+                                silq_quant_act22_h4_groups(mt, 0, SILQ_MOE_INTER >> 5, &p->priv_act2[j]);
+                            } else {
+                                silqing_quant_act22_h4_c(mt, SILQ_MOE_INTER, &p->priv_act2[j]);
+                            }
                         }
-                        silqing_quant_act22_h4_c(mt, SILQ_MOE_INTER, &p->priv_act2[j]);
                     }
                 }
             }
@@ -1504,6 +1593,7 @@ static int silq_cold_pool_ensure_init(void) {
     return 1;
 }
 
+__attribute__((noinline))
 int silqing_avx512_run_cold_batch(
     const float* x_batch,
     int n_tokens,
@@ -1551,6 +1641,7 @@ int silqing_avx512_run_cold_batch(
     p->active_toks = active_toks;
     p->n_active_toks = n_active;
     p->y_accum_batch = y_accum_batch;
+    p->skip_tok_quant = 0;
 
     if (n_active == 1) {
         const int tok = active_toks[0];
@@ -1558,14 +1649,13 @@ int silqing_avx512_run_cold_batch(
     }
 
     int ng = 0;
-    int idx = 0;
     const int max_g = 4;
-    while (idx < n_jobs) {
+    for (int idx = 0; idx < n_jobs; ) {
+        const void* const w0 = jobs[idx].w13_ptr;
+        const int b0 = jobs[idx].is_45bpw;
         int cnt = 1;
-        while (cnt < max_g && (idx + cnt) < n_jobs &&
-               jobs[idx + cnt].w13_ptr == jobs[idx].w13_ptr &&
-               jobs[idx + cnt].is_45bpw == jobs[idx].is_45bpw) {
-            ++cnt;
+        for (; cnt < max_g && (idx + cnt) < n_jobs; ++cnt) {
+            if (jobs[idx + cnt].w13_ptr != w0 || jobs[idx + cnt].is_45bpw != b0) break;
         }
         p->grp_start[ng] = idx;
         p->grp_cnt[ng] = cnt;
@@ -1583,7 +1673,7 @@ int silqing_avx512_run_cold_batch(
         }
     }
     p->n_groups = ng;
-    p->grp_row_start = 0;
+    p->grp_row_start = (n_k1 >= 8) ? (n_k1 & ~7) : 0;
     p->bar_cnt[0] = 0u;
     p->bar_cnt[1] = 0u;
     p->bar_phase = 0u;
@@ -1875,6 +1965,28 @@ int silqing_avx512_run_selftest(int verbose) {
     if (silqing_avx512_run_cold_expert_ffn(x_test, ffn4_w13, ffn4_s13, ffn4_w2, ffn4_s2, y_ffn_8t, 1, 8, &s8) != 0) fail = 1;
     ulp_ffn45 = silq_max_ulp_diff(y_ffn_1t, y_ffn_8t, SILQ_HIDDEN_SIZE);
     if (ulp_ffn45 != 0ULL || s1.sec_repaired != 0u || s8.sec_repaired != 0u) fail = 1;
+
+    /* 3. V2 carry-free [1..127] SWAR negation + run_cold_batch parity */
+    for (int sample = 0; sample < 64; ++sample) {
+        uint64_t packed = 0ULL;
+        int8_t expected[8];
+        for (int b = 0; b < 8; ++b) {
+            const int8_t val = (int8_t)(1 + (int)(silq_splitmix64(&rng) % 127ULL));
+            expected[b] = (int8_t)(-val);
+            packed |= ((uint64_t)(uint8_t)val << (b * 8));
+        }
+        const uint64_t swar_res = silqing_swar127_negate_u64(packed);
+        for (int b = 0; b < 8; ++b) {
+            if ((int8_t)((swar_res >> (b * 8)) & 0xFFu) != expected[b]) fail = 1;
+        }
+    }
+    SilqingColdJob cj = {ffn3_w13, ffn3_s13, ffn3_w2, ffn3_s2, 1.0f, 0, 0};
+    SilqingSecdedStats c_st = {0u, 0u, 0};
+    memset(y_ffn_8t, 0, sizeof(float) * (size_t)SILQ_HIDDEN_SIZE);
+    /* Reset bit flip before run_cold_batch test: use ffn4 instead for clean checksum */
+    cj.w13_ptr = ffn4_w13; cj.w13_sc = ffn4_s13; cj.w2_ptr = ffn4_w2; cj.w2_sc = ffn4_s2; cj.is_45bpw = 1;
+    if (silqing_avx512_run_cold_batch(x_test, 1, 1, &cj, y_ffn_8t, &c_st) != 0) fail = 1;
+    if (silq_max_ulp_diff(y_ffn_1t, y_ffn_8t, SILQ_HIDDEN_SIZE) != 0ULL) fail = 1;
 
     if (verbose) {
         printf("{\"status\":\"%s\",\"ulp_3125\":%llu,\"fp64_diff_3125\":%.3e,"

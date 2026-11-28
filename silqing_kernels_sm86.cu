@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Silqing V1: Bare-Metal CUDA sm_86 Compute & Safety Kernels.
+// Silqing V2: Bare-Metal CUDA sm_86 Compute & Safety Kernels.
 //
 // Built on SiliGemma 1.0 (Moissanite-Labs/siligemma) and extended for Inkling-2-Mini Loop + Form B:
 //   - Canonical 128-lane 0-ULP binary tree reduction matching AVX-512 & CPU bit-for-bit
@@ -2461,7 +2461,7 @@ void p223a_exact_router_lookahead_sm86(
     }
 }
 
-// Fast B=1 single-warp lookahead sigmoid+bias+topM+(p-1) union (after 16-block BF16 router GEMV)
+// Fast B=1 single-warp lookahead sigmoid+bias+topM+(p-1) union emitting top-2 cold candidates in score order
 __global__ __launch_bounds__(128, 12)
 void p223a_b1_topk_union_sm86(
     const float* __restrict__ router_logits,
@@ -2474,10 +2474,12 @@ void p223a_b1_topk_union_sm86(
     uint32_t* __restrict__ out_pred_cold_bm_u32
 ) {
     __shared__ uint32_t sm_bm[4];
-    __shared__ uint32_t sm_top1_cold;
+    __shared__ uint32_t sm_top_cold[2];
+    __shared__ uint32_t sm_top_cold_cnt;
     const uint32_t tid = threadIdx.x;
     if (tid < 4u) sm_bm[tid] = 0u;
-    if (tid == 0u) sm_top1_cold = 0xFFFFFFFFu;
+    if (tid < 2u) sm_top_cold[tid] = 0xFFFFFFFFu;
+    if (tid == 0u) sm_top_cold_cnt = 0u;
     const float bias = (next_router_bias_f32 != nullptr) ? __ldg(&next_router_bias_f32[tid]) : 0.0f;
     const float score = (1.0f / (1.0f + expf(-router_logits[tid]))) + bias;
     __shared__ float sm_sc[N_EXPERTS];
@@ -2511,9 +2513,11 @@ void p223a_b1_topk_union_sm86(
             }
             if (tid == 0u) {
                 sm_bm[bi >> 5] |= (1u << (bi & 31u));
-                if (sm_top1_cold == 0xFFFFFFFFu && next_hot_mask_u32 != nullptr &&
+                if (next_hot_mask_u32 != nullptr &&
                     ((next_hot_mask_u32[bi >> 5] >> (bi & 31u)) & 1u) == 0u) {
-                    sm_top1_cold = bi;
+                    if (sm_top_cold_cnt == 0u || (sm_top_cold_cnt == 1u && t < 6u)) {
+                        sm_top_cold[sm_top_cold_cnt++] = bi;
+                    }
                 }
             }
         }
@@ -2525,15 +2529,16 @@ void p223a_b1_topk_union_sm86(
         if (out_pred_all_bm_u32 != nullptr) out_pred_all_bm_u32[tid] = bm;
         if (out_pred_cold_bm_u32 != nullptr) {
             uint32_t cbm = 0u;
-            if (sm_top1_cold < N_EXPERTS && (sm_top1_cold >> 5) == tid) {
-                cbm = (1u << (sm_top1_cold & 31u));
+            for (uint32_t c = 0u; c < 2u; ++c) {
+                const uint32_t ce = sm_top_cold[c];
+                if (ce < N_EXPERTS && (ce >> 5) == tid) cbm |= (1u << (ce & 31u));
             }
             out_pred_cold_bm_u32[tid] = cbm;
         }
     }
 }
 
-// Contractive Riccati-Cayley extrapolation damper on p >= 3 (rank-64 preserved subspace projection)
+// V2 contractive Riccati-Cayley extrapolation damper on p >= 3 (zero preserved-subspace orthogonal leak)
 __global__ __launch_bounds__(128, 10)
 void riccati_cayley_extrap_f32_sm86(
     const float* __restrict__ h_prev,
@@ -2549,7 +2554,9 @@ void riccati_cayley_extrap_f32_sm86(
     float eta_p,
     float alpha_cay,
     float rho_guard,
-    uint32_t enable_flag
+    uint32_t enable_flag,
+    float d_keep_scale = 1.0f,
+    float rho_total_guard = 0.0f
 ) {
     __shared__ float sm_delta[HIDDEN_SIZE];
     __shared__ float sm_proj[HIDDEN_SIZE];
@@ -2581,25 +2588,29 @@ void riccati_cayley_extrap_f32_sm86(
     }
     __syncthreads();
 
-    if (q_keep_col64 != nullptr && rank_keep > 0u) {
-        for (int gs = 0; gs < 2; ++gs) {
-            for (uint32_t r = 0u; r < rank_keep; ++r) {
-                float acc = 0.0f;
-                for (uint32_t i = tid; i < dim; i += 128u) {
-                    acc += __ldg(&q_keep_col64[static_cast<uint64_t>(i) * rank_keep + r]) * sm_proj[i];
+    auto project_sm_proj_out_qkeep = [&]() {
+        if (q_keep_col64 != nullptr && rank_keep > 0u) {
+            for (int gs = 0; gs < 2; ++gs) {
+                for (uint32_t r = 0u; r < rank_keep; ++r) {
+                    float acc = 0.0f;
+                    for (uint32_t i = tid; i < dim; i += 128u) {
+                        acc += __ldg(&q_keep_col64[static_cast<uint64_t>(i) * rank_keep + r]) * sm_proj[i];
+                    }
+                    const float coef = tree_reduce_128_sm86(acc, sm_warp4);
+                    for (uint32_t i = tid; i < dim; i += 128u) {
+                        sm_proj[i] -= coef * __ldg(&q_keep_col64[static_cast<uint64_t>(i) * rank_keep + r]);
+                    }
+                    __syncthreads();
                 }
-                const float coef = tree_reduce_128_sm86(acc, sm_warp4);
-                for (uint32_t i = tid; i < dim; i += 128u) {
-                    sm_proj[i] -= coef * __ldg(&q_keep_col64[static_cast<uint64_t>(i) * rank_keep + r]);
-                }
-                __syncthreads();
             }
         }
-    }
+    };
+    project_sm_proj_out_qkeep();
 
     float proj_ss = 0.0f;
     for (uint32_t i = tid; i < dim; i += 128u) {
         const float pv = sm_proj[i];
+        sm_delta[i] = sm_delta[i] - pv; // sm_delta now holds exact d_keep component
         proj_ss += pv * pv;
     }
     const float n_proj = sqrtf(tree_reduce_128_sm86(proj_ss, sm_warp4));
@@ -2631,14 +2642,136 @@ void riccati_cayley_extrap_f32_sm86(
             float corr = 0.0f;
 #pragma unroll
             for (uint32_t r = 0u; r < WOODBURY_RANK; ++r) corr += u_8xd[static_cast<uint64_t>(r) * dim + i] * sm_y[r];
-            const float d_keep = sm_delta[i] - sm_proj[i];
-            ho[i] = hp[i] + d_keep + scale * (sm_proj[i] - alpha_cay * corr);
+            sm_proj[i] = scale * (sm_proj[i] - alpha_cay * corr);
         }
     } else {
+        for (uint32_t i = tid; i < dim; i += 128u) sm_proj[i] = scale * sm_proj[i];
+    }
+    __syncthreads();
+
+    // Ensure full perpendicular correction (even Woodbury term) stays strictly orthogonal to Q_keep!
+    project_sm_proj_out_qkeep();
+
+    float total_sc = 1.0f;
+    if (pd != nullptr && rho_total_guard > 0.0f) {
+        float st_ss = 0.0f;
         for (uint32_t i = tid; i < dim; i += 128u) {
-            const float d_keep = sm_delta[i] - sm_proj[i];
-            ho[i] = hp[i] + d_keep + scale * sm_proj[i];
+            const float sv = d_keep_scale * sm_delta[i] + sm_proj[i];
+            st_ss += sv * sv;
         }
+        const float n_step = sqrtf(tree_reduce_128_sm86(st_ss, sm_warp4));
+        __syncthreads();
+        if (n_step > 1.0e-12f && n_step > (rho_total_guard * n_pd)) {
+            total_sc = (rho_total_guard * n_pd) / n_step;
+        }
+    }
+    for (uint32_t i = tid; i < dim; i += 128u) {
+        ho[i] = hp[i] + total_sc * (d_keep_scale * sm_delta[i] + sm_proj[i]);
+    }
+}
+
+// V2 LoopCD-Hidden pre-coda extrapolation: h' = h_R + omega * M_out(h_R - h_b) (0 extra coda FLOPs)
+__global__ __launch_bounds__(128, 12)
+void loopcd_hidden_extrap_f32_sm86(
+    const float* __restrict__ h_prev,
+    const float* h_cur,
+    float* h_out,
+    uint32_t dim,
+    float omega,
+    float outlier_rms_thresh
+) {
+    __shared__ float sm_warp4[4];
+    const uint32_t b = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const float* hp = h_prev + static_cast<uint64_t>(b) * dim;
+    const float* hc = h_cur  + static_cast<uint64_t>(b) * dim;
+    float* ho       = h_out  + static_cast<uint64_t>(b) * dim;
+    if (omega == 0.0f) {
+        if (ho != hc) {
+            for (uint32_t i = tid; i < dim; i += 128u) ho[i] = hc[i];
+        }
+        return;
+    }
+    float lim = 1.0e30f;
+    if (outlier_rms_thresh > 0.0f) {
+        float ss = 0.0f;
+        for (uint32_t i = tid; i < dim; i += 128u) {
+            const float c = hc[i];
+            ss += c * c;
+        }
+        const float rms = sqrtf(tree_reduce_128_sm86(ss, sm_warp4) / static_cast<float>(dim) + RMS_NORM_EPS);
+        lim = outlier_rms_thresh * rms;
+    }
+    for (uint32_t i = tid; i < dim; i += 128u) {
+        const float c = hc[i];
+        const float d = (fabsf(c) > lim) ? 0.0f : (c - hp[i]);
+        ho[i] = c + omega * d;
+    }
+}
+
+// V2 outlier-guarded adaptive halting epilogue (outputs [rho_hat, step_ratio, cos_v, sr_clean])
+__global__ __launch_bounds__(128, 10)
+void riccati_outlier_safe_halt_sm86(
+    const float* __restrict__ prev_exit,
+    const float* __restrict__ cur_exit,
+    const float* __restrict__ prev_delta,
+    uint32_t dim,
+    float outlier_rms_thresh,
+    float* __restrict__ out_metrics4
+) {
+    __shared__ float sm_warp4[4];
+    const uint32_t tid = threadIdx.x;
+    float sc = 0.0f;
+    for (uint32_t i = tid; i < dim; i += 128u) {
+        const float b = cur_exit[i];
+        sc += b * b;
+    }
+    const float ss_cur = tree_reduce_128_sm86(sc, sm_warp4);
+    __syncthreads();
+    const float rms_cur = sqrtf(ss_cur / static_cast<float>(dim) + RMS_NORM_EPS);
+    const float lim = (outlier_rms_thresh > 0.0f) ? (outlier_rms_thresh * rms_cur) : 1.0e30f;
+
+    float sp = 0.0f, sd = 0.0f, dp = 0.0f, spd = 0.0f, sc_cln = 0.0f, sd_cln = 0.0f;
+    for (uint32_t i = tid; i < dim; i += 128u) {
+        const float a = prev_exit[i];
+        const float b = cur_exit[i];
+        const float diff = b - a;
+        sp += a * a;
+        sd += diff * diff;
+        dp += a * b;
+        if (fabsf(b) <= lim) {
+            sc_cln += a * a;
+            sd_cln += diff * diff;
+        }
+        if (prev_delta != nullptr) {
+            const float pd = prev_delta[i];
+            spd += pd * pd;
+        }
+    }
+    const float n_prev = sqrtf(tree_reduce_128_sm86(sp, sm_warp4));
+    __syncthreads();
+    const float n_cur  = sqrtf(ss_cur);
+    const float n_diff = sqrtf(tree_reduce_128_sm86(sd, sm_warp4));
+    __syncthreads();
+    const float dot_pc = tree_reduce_128_sm86(dp, sm_warp4);
+    __syncthreads();
+    const float n_pd   = (prev_delta != nullptr) ? sqrtf(tree_reduce_128_sm86(spd, sm_warp4)) : 0.0f;
+    __syncthreads();
+    const float n_pc_cln = sqrtf(tree_reduce_128_sm86(sc_cln, sm_warp4));
+    __syncthreads();
+    const float n_dc_cln = sqrtf(tree_reduce_128_sm86(sd_cln, sm_warp4));
+
+    if (tid == 0u) {
+        const float step_ratio = n_diff / (n_prev + 1.0e-6f);
+        const float sr_clean   = n_dc_cln / (n_pc_cln + 1.0e-6f);
+        const float cos_v = (n_prev > 0.0f && n_cur > 0.0f)
+            ? fminf(1.0f, fmaxf(-1.0f, dot_pc / (n_prev * n_cur)))
+            : ((n_prev == 0.0f && n_cur == 0.0f) ? 1.0f : 0.0f);
+        const float rho_hat = (prev_delta != nullptr && n_pd > 1.0e-12f) ? (n_diff / n_pd) : 0.0f;
+        out_metrics4[0] = rho_hat;
+        out_metrics4[1] = step_ratio;
+        out_metrics4[2] = cos_v;
+        out_metrics4[3] = sr_clean;
     }
 }
 

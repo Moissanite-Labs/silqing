@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Silqing V1: Bare-Metal sm_86 + i9 AVX-512 B*=2 Form B Static Arena,
+// Silqing V2: Bare-Metal sm_86 + i9 AVX-512 B*=2 Form B Static Arena,
 // Zero-Anchor .slqi Wire Format, Canonical 0-ULP Reduction Trees, SECDED+IRIS Canary,
 // HYST_2 3x Loop Cache, 1-Pass Loop-Window Collapse, & Riccati Contraction Guard.
 //
@@ -137,7 +137,7 @@ static constexpr uint32_t WOODBURY_RANK                 = 8u;
 static constexpr size_t   WOODBURY_CONST_BYTES          = 256u;
 static constexpr double   RICCATI_RHO_STAR              = 0.6180339887498949;
 static constexpr double   RICCATI_RHO_MAX               = 0.618034;
-static constexpr float    RICCATI_STEP_RATIO_MAX        = 1.5f;
+static constexpr float    RICCATI_STEP_RATIO_MAX           = 1.5f;
 static constexpr float    EXIT_COS_MIN                  = 0.75f;
 static constexpr float    DUAL_AXIS_BETA_MIN            = 0.55f;                   // 11/20
 static constexpr uint32_t PLC_SCAN_CYCLE_NS             = 33333u;
@@ -1245,13 +1245,15 @@ constexpr uint32_t monna_ball_idx(uint32_t e) noexcept {
     return monna7_u32(e & 127u) >> 3u;
 }
 
-// Stage-2 contractive Riccati-Cayley extrapolation damper on p >= 3 (K=4, K=5)
-// Computes h_next = h_prev + eta_p * guard * Q_Cayley(alpha) * Pi_keep(f_raw - h_prev)
+// V2 contractive Riccati-Cayley extrapolation damper on p >= 3
+// At p == 3 (contract_keep_scale == 1.0, rho_total_guard == 0.0): preserves d_keep 1.0x and
+// projects perpendicular Woodbury correction strictly out of Q_keep (preserved-subspace leak <= 1e-6).
+// At p >= 4: contracts keep+perp by contract_keep_scale and total-step rho_total_guard < 0.618.
 inline void apply_riccati_cayley_extrapolation_f32(
     const float* h_prev,
     const float* f_raw,
     const float* prev_delta,
-    const float* q_keep_col64, // [dim, 64] row-major orthonormal basis (or nullptr => identity)
+    const float* q_keep_col64, // [dim, rank_keep] row-major orthonormal basis (or nullptr => identity)
     const float* u8,           // [dim, 8] or nullptr
     const float* v8,           // [dim, 8] or nullptr
     const float* inv64,        // [8, 8] or nullptr
@@ -1260,33 +1262,39 @@ inline void apply_riccati_cayley_extrapolation_f32(
     uint32_t rank_keep,
     float eta_p,
     float alpha_cay,
-    float rho_guard
+    float rho_guard,
+    float contract_keep_scale = 1.0f,
+    float rho_total_guard = 0.0f
 ) noexcept {
-    std::vector<float> delta(dim), proj(dim, 0.0f), sq_proj(dim), sq_pd(dim);
+    std::vector<float> delta(dim), proj(dim, 0.0f), d_keep(dim, 0.0f), cand_perp(dim, 0.0f), sq_proj(dim), sq_pd(dim);
     for (size_t i = 0u; i < dim; ++i) {
         delta[i] = f_raw[i] - h_prev[i];
+        proj[i] = delta[i];
         sq_pd[i] = (prev_delta != nullptr) ? (prev_delta[i] * prev_delta[i]) : 0.0f;
     }
-    if (q_keep_col64 != nullptr && rank_keep > 0u) {
-        std::vector<double> coeffs(rank_keep, 0.0);
-        for (uint32_t r = 0u; r < rank_keep; ++r) {
-            double acc = 0.0;
-            for (size_t i = 0u; i < dim; ++i) acc += double(q_keep_col64[i * rank_keep + r]) * double(delta[i]);
-            coeffs[r] = acc;
+    auto project_out_qkeep = [&](std::vector<float>& vec) {
+        if (q_keep_col64 == nullptr || rank_keep == 0u) return;
+        for (int gs = 0; gs < 2; ++gs) {
+            std::vector<double> coeffs(rank_keep, 0.0);
+            for (uint32_t r = 0u; r < rank_keep; ++r) {
+                double acc = 0.0;
+                for (size_t i = 0u; i < dim; ++i) acc += double(q_keep_col64[i * rank_keep + r]) * double(vec[i]);
+                coeffs[r] = acc;
+            }
+            for (size_t i = 0u; i < dim; ++i) {
+                double sub = 0.0;
+                for (uint32_t r = 0u; r < rank_keep; ++r) sub += double(q_keep_col64[i * rank_keep + r]) * coeffs[r];
+                vec[i] = static_cast<float>(double(vec[i]) - sub);
+            }
         }
-        for (size_t i = 0u; i < dim; ++i) {
-            double acc = 0.0;
-            for (uint32_t r = 0u; r < rank_keep; ++r) acc += double(q_keep_col64[i * rank_keep + r]) * coeffs[r];
-            proj[i] = static_cast<float>(acc);
-        }
-    } else {
-        proj = delta;
-    }
+    };
+    project_out_qkeep(proj);
+    for (size_t i = 0u; i < dim; ++i) d_keep[i] = delta[i] - proj[i];
     for (size_t i = 0u; i < dim; ++i) sq_proj[i] = proj[i] * proj[i];
     const float n_proj = std::sqrt(canonical_tree_sum_block128_f32(sq_proj.data(), dim));
+    const float n_pd = (prev_delta != nullptr) ? std::sqrt(canonical_tree_sum_block128_f32(sq_pd.data(), dim)) : 0.0f;
     float scale = eta_p;
     if (prev_delta != nullptr && rho_guard > 0.0f) {
-        const float n_pd = std::sqrt(canonical_tree_sum_block128_f32(sq_pd.data(), dim));
         const float max_step = rho_guard * n_pd;
         if (n_proj > 1.0e-12f && (scale * n_proj) > max_step) {
             scale = max_step / n_proj;
@@ -1304,11 +1312,66 @@ inline void apply_riccati_cayley_extrapolation_f32(
         for (size_t i = 0u; i < dim; ++i) {
             double corr = 0.0;
             for (uint32_t j = 0u; j < WOODBURY_RANK; ++j) corr += double(u8[i * WOODBURY_RANK + j]) * inv_vTx[j];
-            const float cay = static_cast<float>(double(proj[i]) - double(alpha_cay) * corr);
-            h_next_out[i] = h_prev[i] + scale * cay;
+            cand_perp[i] = static_cast<float>(double(scale) * (double(proj[i]) - double(alpha_cay) * corr));
         }
     } else {
-        for (size_t i = 0u; i < dim; ++i) h_next_out[i] = h_prev[i] + scale * proj[i];
+        for (size_t i = 0u; i < dim; ++i) cand_perp[i] = scale * proj[i];
+    }
+    project_out_qkeep(cand_perp);
+    std::vector<float> step_vec(dim, 0.0f), sq_step(dim, 0.0f);
+    for (size_t i = 0u; i < dim; ++i) {
+        step_vec[i] = contract_keep_scale * d_keep[i] + cand_perp[i];
+        sq_step[i] = step_vec[i] * step_vec[i];
+    }
+    float total_sc = 1.0f;
+    if (prev_delta != nullptr && rho_total_guard > 0.0f) {
+        const float n_step = std::sqrt(canonical_tree_sum_block128_f32(sq_step.data(), dim));
+        if (n_step > 1.0e-12f && n_step > rho_total_guard * n_pd) {
+            total_sc = (rho_total_guard * n_pd) / n_step;
+        }
+    }
+    for (size_t i = 0u; i < dim; ++i) h_next_out[i] = h_prev[i] + total_sc * step_vec[i];
+}
+
+// V2 carry-free SWAR two's-complement negation for 8 packed bytes strictly in [1..127]
+constexpr uint64_t swar_negate_u64_127(uint64_t packed_bytes) noexcept {
+    return (~packed_bytes) + 0x0101010101010101ULL;
+}
+
+// V2 ClassLRU 8-tier exponential CRF(half_life=128) weight and decay
+inline double crf_decay_rate(uint32_t half_life = 128u) noexcept {
+    return std::exp(-0.6931471805599453 / static_cast<double>(half_life > 0u ? half_life : 128u));
+}
+
+constexpr double crf_8tier_mult(uint32_t age_steps) noexcept {
+    constexpr double kTiers[8] = {
+        1.0, 0.7071067811865476, 0.5, 0.3535533905932738,
+        0.25, 0.1767766952966369, 0.125, 0.08838834764831845
+    };
+    const uint32_t tier = (age_steps >> 4) < 7u ? (age_steps >> 4) : 7u;
+    return kTiers[tier];
+}
+
+// V2 LoopCD-Hidden pre-coda extrapolation with outlier-channel FP32 guard
+inline void loopcd_hidden_extrap_cpu(
+    const float* h_prev,
+    const float* h_cur,
+    float* h_out,
+    size_t dim,
+    float omega,
+    float outlier_rms_thresh = 8.0f
+) {
+    if (omega == 0.0f) {
+        std::memcpy(h_out, h_cur, dim * sizeof(float));
+        return;
+    }
+    std::vector<float> sq(dim);
+    for (size_t i = 0u; i < dim; ++i) sq[i] = h_cur[i] * h_cur[i];
+    const float rms = std::sqrt(canonical_tree_sum_block128_f32(sq.data(), dim) / static_cast<float>(dim) + RMS_NORM_EPS);
+    const float lim = (outlier_rms_thresh > 0.0f) ? (outlier_rms_thresh * rms) : 1.0e30f;
+    for (size_t i = 0u; i < dim; ++i) {
+        const float d = (std::fabs(h_cur[i]) > lim) ? 0.0f : (h_cur[i] - h_prev[i]);
+        h_out[i] = h_cur[i] + omega * d;
     }
 }
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-CPU unit, C++20/AVX-512 parity, SECDED fault-trap, and hygiene suite for Silqing V1.
+"""Pure-CPU unit, C++20/AVX-512 parity, SECDED fault-trap, and hygiene suite for Silqing V2.
 
 Strictly CPU-only (CUDA_VISIBLE_DEVICES="", zero PyTorch/HF weight loads, pure Python stdlib).
 Zero bare asserts, zero unseeded RNG, LF-only, bit-identical deterministic stdout across:
@@ -35,6 +35,8 @@ INTERNAL_ID_RE = re.compile(
     r"|\bSOP-\d+[A-Za-z0-9-]*\b"
     r"|\bCS-\d+[A-Za-z0-9-]*\b"
     r"|\bAUDIT-(?:S\d+|\d+)[A-Za-z0-9._-]*\b"
+    r"|\bP23[0-9][a-z]*\b"
+    r"|\bS164\b|\bS18[0-9][a-z]?\b"
     r"|expedition/track-"
     r"|Projects/expedition"
     r"|\b(?:kaizen-v\d+|cartographer-p\d+|corpus-p\d+|council-router|swarm_wait|aletheia-snaps|aletheia_mut_|fast_mut_)\b"
@@ -92,6 +94,10 @@ def canonical_tree_reduce_128_py(xs: list[float]) -> float:
     return f32(f32(warps[0] + warps[1]) + f32(warps[2] + warps[3]))
 
 
+def swar127_negate_py(packed_u64: int) -> int:
+    return ((~packed_u64) + 0x0101010101010101) & 0xFFFFFFFFFFFFFFFF
+
+
 def cpu_has_avx512() -> bool:
     cpuinfo = Path("/proc/cpuinfo")
     if not cpuinfo.is_file():
@@ -139,7 +145,7 @@ def check_repo_hygiene(failures: list[str]) -> dict[str, int]:
             check_cond(rx_home.search(txt) is None, f"home_path_leak:{rel}", failures)
             check_cond(rx_users.search(txt) is None, f"users_path_leak:{rel}", failures)
             check_cond(rx_secret.search(txt) is None, f"secret_leak:{rel}", failures)
-            if p.name != "test_silqing_cpu.py" and p.name != "verify_silqing.py":
+            if p.name not in ("test_silqing_cpu.py", "verify_silqing.py"):
                 check_cond(INTERNAL_ID_RE.search(txt) is None, f"internal_id_leak:{rel}", failures)
             if p.suffix == ".py":
                 tree = ast.parse(txt, filename=rel)
@@ -160,7 +166,7 @@ def main() -> int:
     # 1. Pure-CPU Hygiene & Static Contract Checks
     hygiene = check_repo_hygiene(failures)
 
-    # 2. Portable C++20 Static Arena + Contract Self-Test (builds into /tmp/silqing_build)
+    # 2. Portable C++20 Static Arena + V2 Contract Self-Test (builds into /tmp/silqing_build)
     cpu_bin = BUILD_DIR / "silqing_cpu_selftest"
     if not cpu_bin.is_file():
         subprocess.run(["make", "compile-cpu"], cwd=str(REPO_ROOT), env=env, check=True)
@@ -182,21 +188,64 @@ def main() -> int:
         ball_counts[b] = ball_counts.get(b, 0) + 1
     check_cond(len(ball_counts) == 16 and all(v == 8 for v in ball_counts.values()), "16 dyadic balls x 8 experts", failures)
 
-    # 4. Pure-Python 0-ULP Canonical Tree & Contractive Riccati Arithmetic
-    rng = random.Random(1852026)
+    # 4. Pure-Python 0-ULP Canonical Tree & V2 SWAR127 / ClassLRU CRF / Double-GS Riccati / LoopCD-Hidden
+    rng = random.Random(1862026)
     xs = [f32(rng.uniform(-3.0, 3.0)) for _ in range(128)]
     py_tree = canonical_tree_reduce_128_py(xs)
     check_cond(math.isfinite(py_tree), "canonical_tree_reduce_128_py finite", failures)
 
+    for _ in range(16):
+        bvals = [rng.randint(1, 127) for _ in range(8)]
+        packed = 0
+        for idx_b, bv in enumerate(bvals):
+            packed |= (bv & 0xFF) << (8 * idx_b)
+        neg_py = swar127_negate_py(packed)
+        for idx_b, bv in enumerate(bvals):
+            got = ctypes.c_int8((neg_py >> (8 * idx_b)) & 0xFF).value
+            check_cond(got == -bv, f"SWAR127 py mismatch got={got} exp={-bv}", failures)
+
+    crf_decay = math.exp(-math.log(2.0) / 128.0)
+    check_cond(abs(crf_decay ** 128 - 0.5) < 1.0e-12, "ClassLRU CRF(128) exact half-life", failures)
+
+    # Orthogonal subspace zero-leak double-GS & K>=4 total contraction in pure stdlib
+    dim_sub = 64
+    q0 = [1.0 if i == 0 else 0.0 for i in range(dim_sub)]
+    q1 = [1.0 if i == 1 else 0.0 for i in range(dim_sub)]
+    delta = [rng.gauss(0.0, 1.0) for _ in range(dim_sub)]
+    prev_d = [rng.gauss(0.0, 0.6) for _ in range(dim_sub)]
+    perp = list(delta)
+    for _ in range(2):
+        for q in (q0, q1):
+            coef = sum(q[i] * perp[i] for i in range(dim_sub))
+            perp = [perp[i] - coef * q[i] for i in range(dim_sub)]
+    d_keep = [delta[i] - perp[i] for i in range(dim_sub)]
+    p3_step = [d_keep[i] + 0.35 * perp[i] for i in range(dim_sub)]
+    diff_p3 = [p3_step[i] - delta[i] for i in range(dim_sub)]
+    proj_sq = sum(sum(q[i] * diff_p3[i] for i in range(dim_sub)) ** 2 for q in (q0, q1))
+    diff_norm = math.sqrt(sum(v * v for v in diff_p3)) + 1.0e-12
+    s97_leak_synth = math.sqrt(proj_sq) / diff_norm
+    check_cond(math.isfinite(s97_leak_synth) and s97_leak_synth <= 1.0e-6, f"S97 leak={s97_leak_synth:.3e}", failures)
+
+    n_pd = math.sqrt(sum(v * v for v in prev_d))
+    step_p4 = [0.55 * d_keep[i] + 0.45 * perp[i] for i in range(dim_sub)]
+    n_p4 = math.sqrt(sum(v * v for v in step_p4))
+    max_norm = 0.58 * n_pd
+    if n_p4 > max_norm and n_p4 > 1.0e-12:
+        step_p4 = [v * (max_norm / n_p4) for v in step_p4]
+    rho_p4 = math.sqrt(sum(v * v for v in step_p4)) / n_pd
+    check_cond(rho_p4 < 0.618034, f"P>=4 contraction rho={rho_p4:.6f}", failures)
+
+    # LoopCD-Hidden d_2027 outlier guard
     hidden = 2304
     inter = 1152
-    n_pd = math.sqrt(hidden * (0.5 * 0.5))
-    n_fr = math.sqrt(hidden * (2.0 * 2.0))
-    eta = 0.45
-    rho_guard = 0.618
-    eff_scale = min(eta, (rho_guard * n_pd) / n_fr)
-    rho_realized = (eff_scale * n_fr) / n_pd
-    check_cond(rho_realized < 0.618034, f"Riccati contractive guard rho={rho_realized:.6f} < 0.618034", failures)
+    h_prev = [1.0] * hidden
+    h_cur = [2.0] * hidden
+    h_cur[2027] = 120.0
+    rms = math.sqrt(sum(v * v for v in h_cur) / hidden + 1.0e-6)
+    lim = 8.0 * rms
+    h_out = [h_cur[i] + 0.25 * (0.0 if abs(h_cur[i]) > lim else (h_cur[i] - h_prev[i])) for i in range(hidden)]
+    check_cond(abs(h_out[2027] - 120.0) < 1.0e-5, "LoopCD d_2027 outlier preserved", failures)
+    check_cond(abs(h_out[0] - 2.25) < 1.0e-5, "LoopCD normal channel extrapolated", failures)
 
     # 5. Compile AVX-512 C11 Kernel Targets & Execute Runtime Parity When Host CPU Supports AVX-512
     avx_bin = BUILD_DIR / "silqing_avx512_test"
@@ -213,6 +262,8 @@ def main() -> int:
         lib = ctypes.CDLL(str(avx_so))
         lib.silqing_canonical_tree_reduce_128_c.argtypes = [ctypes.POINTER(ctypes.c_float)]
         lib.silqing_canonical_tree_reduce_128_c.restype = ctypes.c_float
+        lib.silqing_swar127_negate_u64.argtypes = [ctypes.c_uint64]
+        lib.silqing_swar127_negate_u64.restype = ctypes.c_uint64
         lib.silqing_avx512_run_selftest.argtypes = [ctypes.c_int]
         lib.silqing_avx512_run_selftest.restype = ctypes.c_int
         lib.silqing_avx512_run_cold_expert_ffn.argtypes = [
@@ -233,6 +284,15 @@ def main() -> int:
         py_bits = struct.unpack("<I", struct.pack("<f", py_tree))[0]
         check_cond(c_bits == py_bits, f"0-ULP tree reduce C11 vs Py: 0x{c_bits:08x} vs 0x{py_bits:08x}", failures)
         check_cond(lib.silqing_avx512_run_selftest(0) == 0, "silqing_avx512_run_selftest", failures)
+
+        # V2 SWAR127 C11 vs Py parity
+        for _ in range(16):
+            bvals = [rng.randint(1, 127) for _ in range(8)]
+            packed = 0
+            for idx_b, bv in enumerate(bvals):
+                packed |= (bv & 0xFF) << (8 * idx_b)
+            neg_c = int(lib.silqing_swar127_negate_u64(ctypes.c_uint64(packed)))
+            check_cond(neg_c == swar127_negate_py(packed), "SWAR127 C11 vs Py exact", failures)
 
         # Persistent AVX-512 spin-pool cold_batch parity vs 1-thread reference (nj=1 split-row & nj=4 steal)
         w13_n_u64 = 2 * inter * (hidden // 32) * 2

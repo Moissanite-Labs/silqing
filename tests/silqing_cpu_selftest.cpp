@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Silqing V1: Pure Portable C++20 Static Arena, Wire Contract, & Numerical Self-Test.
+// Silqing V2: Pure Portable C++20 Static Arena, Wire Contract, & Numerical Self-Test.
 // Compiles and executes on any CPU without CUDA toolkit or AVX-512 hardware.
 
 #include <algorithm>
@@ -122,7 +122,7 @@ int main() {
         chk(ball_counts[b] == 8u, "monna_ball_idx 8 experts per dyadic ball");
     }
 
-    // 5. HYST_2 Kirchhoff Flow Conservation
+    // 5. ClassLRU / HYST_2 Kirchhoff Flow Conservation
     {
         uint32_t hot_count = 0u;
         for (const auto& ex : experts) hot_count += ex.is_hot_vram;
@@ -209,6 +209,51 @@ int main() {
     chk(!dispatch_cold_to_avx512(2u, false), "B=2 L0..19 -> GPU MMA");
     chk(dispatch_cold_to_avx512(2u, true), "B=2 L20..23 4.5bpw -> AVX-512");
     chk(!dispatch_cold_to_avx512(3u, true), "B=3 L20..23 4.5bpw -> GPU MMA");
+
+    // 9. V2 Contracts: SWAR127, ClassLRU CRF(128), LoopCD-Hidden d_2027 Guard, Double-GS Riccati
+    {
+        for (int sample = 0; sample < 64; ++sample) {
+            uint64_t packed = 0ULL;
+            for (int b = 0; b < 8; ++b) {
+                const uint8_t v = static_cast<uint8_t>(1u + (splitmix64_cpu(rng) % 127ULL));
+                packed |= (static_cast<uint64_t>(v) << (8 * b));
+            }
+            const uint64_t neg = swar_negate_u64_127(packed);
+            for (int b = 0; b < 8; ++b) {
+                const uint8_t orig = static_cast<uint8_t>((packed >> (8 * b)) & 0xFFu);
+                const uint8_t got  = static_cast<uint8_t>((neg >> (8 * b)) & 0xFFu);
+                chk(static_cast<uint8_t>(orig + got) == 0u, "SWAR127 byte two's complement exact");
+            }
+        }
+        chk(std::fabs(crf_decay_rate(128u) - std::exp(-std::log(2.0) / 128.0)) < 1.0e-12, "ClassLRU CRF(128) decay exact");
+        chk(crf_8tier_mult(0u) == 1.0 && crf_8tier_mult(16u) < 0.71 && crf_8tier_mult(128u) < 0.09, "ClassLRU 8-tier curve monotonic");
+
+        std::vector<float> hp(HIDDEN_SIZE, 1.0f), hc(HIDDEN_SIZE, 2.0f), ho(HIDDEN_SIZE, 0.0f);
+        hc[2027] = 120.0f;
+        loopcd_hidden_extrap_cpu(hp.data(), hc.data(), ho.data(), HIDDEN_SIZE, 0.5f, 8.0f);
+        chk(std::fabs(ho[0] - 2.5f) < 1.0e-5f, "LoopCD-Hidden extrapolates normal channels");
+        chk(std::fabs(ho[2027] - 120.0f) < 1.0e-5f, "LoopCD-Hidden outlier guard keeps d_2027 untouched");
+
+        std::vector<float> qkeep(128 * 2, 0.0f);
+        qkeep[0 * 2 + 0] = 1.0f;
+        qkeep[1 * 2 + 1] = 1.0f;
+        std::vector<float> prev_d(128, 0.0f);
+        prev_d[2] = 1.0f;
+        std::vector<float> h_prev(128, 0.0f), f_raw(128, 0.0f), h_p3(128, 0.0f), h_p4(128, 0.0f);
+        f_raw[0] = 0.7f; f_raw[1] = -0.3f; f_raw[2] = 2.0f; f_raw[3] = 2.0f;
+        apply_riccati_cayley_extrapolation_f32(
+            h_prev.data(), f_raw.data(), prev_d.data(), qkeep.data(),
+            nullptr, nullptr, nullptr, h_p3.data(), 128u, 2u, 0.85f, 0.0f, 0.75f, 1.0f, 0.0f);
+        chk(std::fabs(h_p3[0] - 0.7f) < 1.0e-6f && std::fabs(h_p3[1] + 0.3f) < 1.0e-6f,
+            "Riccati p=3 preserved-subspace leak <= 1e-6");
+
+        apply_riccati_cayley_extrapolation_f32(
+            h_prev.data(), f_raw.data(), prev_d.data(), qkeep.data(),
+            nullptr, nullptr, nullptr, h_p4.data(), 128u, 2u, 0.55f, 0.0f, 0.60f, 0.55f, 0.60f);
+        double sq_p4 = 0.0;
+        for (float v : h_p4) sq_p4 += static_cast<double>(v) * static_cast<double>(v);
+        chk(std::sqrt(sq_p4) <= 0.6001, "Riccati p=4 contracts ||step|| <= 0.60 * ||prev_delta||");
+    }
 
     uint32_t r_bits = 0u;
     std::memcpy(&r_bits, &r_cpp, sizeof(r_bits));

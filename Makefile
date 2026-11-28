@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Silqing V1: Bare-Metal CUDA sm_86 + Intel AVX-512 Inference Engine Makefile.
+# Silqing V2: Bare-Metal CUDA sm_86 + Intel AVX-512 Inference Engine Makefile.
 # Builds strictly into /tmp/silqing_build/ so the source tree remains 0-ELF, 0-weights, 0-__pycache__.
 
 SHELL := /bin/bash
@@ -13,10 +13,11 @@ PYTHON    ?= python3
 CUDA_ARCH ?= -arch=sm_86
 BUILD_DIR := /tmp/silqing_build
 
-HOST_WARN     := -Wall,-Wextra,-Werror
-CXX_CPU_FLAGS := -O3 -std=c++20 -Wall -Wextra -Werror
-AVX512_CFLAGS := -O3 -mavx512f -mavx512bw -mavx512dq -mavx512vl -std=c11 -Wall -Wextra -Werror -pthread
-NVCC_FLAGS    := $(CUDA_ARCH) -O3 -std=c++20 --ptxas-options=-v --Werror all-warnings -Xcompiler $(HOST_WARN)
+HOST_WARN         := -Wall,-Wextra,-Werror
+CXX_CPU_FLAGS     := -O3 -std=c++20 -Wall -Wextra -Werror
+AVX512_EXTRA_FLAGS ?=
+AVX512_CFLAGS     := -O3 -fno-math-errno -mavx512f -mavx512bw -mavx512dq -mavx512vl -std=c11 -Wall -Wextra -Werror -pthread $(AVX512_EXTRA_FLAGS)
+NVCC_FLAGS        := $(CUDA_ARCH) -O3 -std=c++20 --ptxas-options=-v --Werror all-warnings -Xcompiler $(HOST_WARN)
 
 .PHONY: all compile-cpu compile-avx512 compile-cuda compile-shared audit-sass test-cpu clean
 
