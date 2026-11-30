@@ -11,8 +11,10 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <mutex>
 #include <pthread.h>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -177,27 +179,45 @@ inline SilqiAuxDirectory compute_aux_directory(
 
 struct NvmlEnergySummary {
     bool available;
+    bool telemetry_complete;
     uint32_t samples;
     double elapsed_s;
+    double nvml_hz;
     double avg_power_w;
     double peak_power_w;
     double min_power_w;
     double energy_j;
     double energy_wh;
+    double mean_temp_c;
     double peak_temp_c;
     double avg_sm_clock_mhz;
     double peak_sm_clock_mhz;
+    uint64_t throttle_mask;
+    uint64_t unknown_bits;
 };
 
 class NvmlSampler100Hz {
 public:
+    static constexpr uint64_t KNOWN_THROTTLE_MASK = 0x00000000000007FFULL;
+
     NvmlSampler100Hz() = default;
     ~NvmlSampler100Hz() {
-        stop();
-        if (lib_) dlclose(lib_);
+        (void)stop();
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!thr_.joinable() && nvml_inited_ && f_shutdown_) {
+            using fn_shut_t = int (*)();
+            auto f_shut = reinterpret_cast<fn_shut_t>(f_shutdown_);
+            (void)f_shut();
+            nvml_inited_ = false;
+        }
+        if (lib_) {
+            dlclose(lib_);
+            lib_ = nullptr;
+        }
     }
 
     bool init(uint32_t dev_idx = 0u) {
+        std::lock_guard<std::mutex> lk(mu_);
         if (inited_) return available_;
         inited_ = true;
         lib_ = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
@@ -209,38 +229,77 @@ public:
         auto f_init = reinterpret_cast<fn_init_t>(dlsym(lib_, "nvmlInit_v2"));
         auto f_cnt  = reinterpret_cast<fn_cnt_t>(dlsym(lib_, "nvmlDeviceGetCount_v2"));
         auto f_hnd  = reinterpret_cast<fn_hnd_t>(dlsym(lib_, "nvmlDeviceGetHandleByIndex_v2"));
+        f_shutdown_ = reinterpret_cast<void*>(dlsym(lib_, "nvmlShutdown"));
         f_pwr_ = reinterpret_cast<void*>(dlsym(lib_, "nvmlDeviceGetPowerUsage"));
         f_tmp_ = reinterpret_cast<void*>(dlsym(lib_, "nvmlDeviceGetTemperature"));
         f_clk_ = reinterpret_cast<void*>(dlsym(lib_, "nvmlDeviceGetClockInfo"));
-        if (!f_init || !f_hnd || !f_pwr_) return false;
+        f_thr_ = reinterpret_cast<void*>(dlsym(lib_, "nvmlDeviceGetCurrentClocksThrottleReasons"));
+        if (!f_init || !f_hnd || !f_pwr_ || !f_tmp_ || !f_clk_ || !f_thr_) return false;
         if (f_init() != 0) return false;
+        nvml_inited_ = true;
         uint32_t cnt = 1u;
-        if (f_cnt && f_cnt(&cnt) == 0 && dev_idx >= cnt) return false;
-        if (f_hnd(dev_idx, &dev_) != 0 || !dev_) return false;
+        if (f_cnt && f_cnt(&cnt) == 0 && dev_idx >= cnt) {
+            if (f_shutdown_) {
+                using fn_shut_t = int (*)();
+                (void)reinterpret_cast<fn_shut_t>(f_shutdown_)();
+                nvml_inited_ = false;
+            }
+            return false;
+        }
+        if (f_hnd(dev_idx, &dev_) != 0 || !dev_) {
+            if (f_shutdown_) {
+                using fn_shut_t = int (*)();
+                (void)reinterpret_cast<fn_shut_t>(f_shutdown_)();
+                nvml_inited_ = false;
+            }
+            return false;
+        }
         available_ = true;
         return true;
     }
 
     void start() {
-        stop();
+        (void)stop();
+        std::lock_guard<std::mutex> lk(mu_);
         samples_.clear();
         samples_.reserve(4096);
+        throttle_mask_or_ = 0ULL;
+        throttle_ok_samples_ = 0u;
+        throttle_fail_samples_ = 0u;
+        getter_fail_samples_ = 0u;
         running_.store(true, std::memory_order_release);
         t_start_ = std::chrono::steady_clock::now();
-        thr_ = std::thread([this]() {
-            using fn_pwr_t = int (*)(void*, uint32_t*);
-            using fn_tmp_t = int (*)(void*, uint32_t, uint32_t*);
-            using fn_clk_t = int (*)(void*, uint32_t, uint32_t*);
-            auto fp = reinterpret_cast<fn_pwr_t>(f_pwr_);
-            auto ft = reinterpret_cast<fn_tmp_t>(f_tmp_);
-            auto fc = reinterpret_cast<fn_clk_t>(f_clk_);
+        const bool avail_local = available_;
+        void* const dev_local = dev_;
+        const auto t_start_local = t_start_;
+        using fn_pwr_t = int (*)(void*, uint32_t*);
+        using fn_tmp_t = int (*)(void*, uint32_t, uint32_t*);
+        using fn_clk_t = int (*)(void*, uint32_t, uint32_t*);
+        using fn_thr_t = int (*)(void*, unsigned long long*);
+        auto fp = reinterpret_cast<fn_pwr_t>(f_pwr_);
+        auto ft = reinterpret_cast<fn_tmp_t>(f_tmp_);
+        auto fc = reinterpret_cast<fn_clk_t>(f_clk_);
+        auto fr = reinterpret_cast<fn_thr_t>(f_thr_);
+        thr_ = std::thread([this, avail_local, dev_local, t_start_local, fp, ft, fc, fr]() {
             while (running_.load(std::memory_order_acquire)) {
                 uint32_t mw = 0u, tc = 0u, mhz = 0u;
-                if (available_ && fp(dev_, &mw) == 0) {
-                    if (ft) (void)ft(dev_, 0u, &tc);
-                    if (fc) (void)fc(dev_, 0u, &mhz);
+                unsigned long long thr_bits = 0ULL;
+                if (avail_local && fp != nullptr && fp(dev_local, &mw) == 0) {
+                    const bool tmp_ok = (ft != nullptr && ft(dev_local, 0u, &tc) == 0);
+                    const bool clk_ok = (fc != nullptr && fc(dev_local, 0u, &mhz) == 0);
+                    const bool thr_ok = (fr != nullptr && fr(dev_local, &thr_bits) == 0);
                     const double t_s = std::chrono::duration<double>(
-                        std::chrono::steady_clock::now() - t_start_).count();
+                        std::chrono::steady_clock::now() - t_start_local).count();
+                    std::lock_guard<std::mutex> wlk(mu_);
+                    if (thr_ok) {
+                        throttle_mask_or_ |= static_cast<uint64_t>(thr_bits);
+                        ++throttle_ok_samples_;
+                    } else {
+                        ++throttle_fail_samples_;
+                    }
+                    if (!tmp_ok || !clk_ok) {
+                        ++getter_fail_samples_;
+                    }
                     samples_.push_back({t_s, double(mw) * 1.0e-3, double(tc), double(mhz)});
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -249,24 +308,30 @@ public:
     }
 
     NvmlEnergySummary stop() {
-        if (running_.load(std::memory_order_acquire)) {
-            running_.store(false, std::memory_order_release);
-            if (thr_.joinable()) thr_.join();
-        }
+        running_.store(false, std::memory_order_release);
+        if (thr_.joinable()) thr_.join();
+        std::lock_guard<std::mutex> lk(mu_);
         const double wall_s = std::max(1.0e-6, std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t_start_).count());
         NvmlEnergySummary s{};
         s.available = available_;
         s.samples = static_cast<uint32_t>(samples_.size());
         s.elapsed_s = wall_s;
-        if (samples_.empty()) return s;
-        double sum_w = 0.0, pk_w = 0.0, mn_w = 1.0e9, pk_c = 0.0, sum_clk = 0.0, pk_clk = 0.0;
+        s.nvml_hz = double(samples_.size()) / wall_s;
+        s.throttle_mask = throttle_mask_or_;
+        s.unknown_bits = throttle_mask_or_ & ~KNOWN_THROTTLE_MASK;
+        if (samples_.empty()) {
+            s.telemetry_complete = false;
+            return s;
+        }
+        double sum_w = 0.0, pk_w = 0.0, mn_w = 1.0e9, sum_c = 0.0, pk_c = 0.0, sum_clk = 0.0, pk_clk = 0.0;
         double ej = 0.0;
         for (size_t i = 0; i < samples_.size(); ++i) {
             const auto& x = samples_[i];
             sum_w += x.w;
             pk_w = std::max(pk_w, x.w);
             mn_w = std::min(mn_w, x.w);
+            sum_c += x.c;
             pk_c = std::max(pk_c, x.c);
             sum_clk += x.mhz;
             pk_clk = std::max(pk_clk, x.mhz);
@@ -287,21 +352,38 @@ public:
         s.min_power_w = mn_w;
         s.energy_j = ej;
         s.energy_wh = ej / 3600.0;
+        s.mean_temp_c = sum_c / double(samples_.size());
         s.peak_temp_c = pk_c;
         s.avg_sm_clock_mhz = sum_clk / double(samples_.size());
         s.peak_sm_clock_mhz = pk_clk;
+        s.telemetry_complete = available_ && (f_thr_ != nullptr) && (f_tmp_ != nullptr) && (f_clk_ != nullptr)
+                            && (throttle_ok_samples_ >= 1u) && (throttle_fail_samples_ == 0u) && (getter_fail_samples_ == 0u)
+                            && (samples_.size() >= 10u) && (ej > 0.0)
+                            && (avg_w >= 1.0 && avg_w <= 600.0)
+                            && (s.mean_temp_c > 0.0 && s.mean_temp_c <= s.peak_temp_c && s.peak_temp_c <= 115.0)
+                            && (s.nvml_hz >= 50.0 && s.nvml_hz <= 500.0)
+                            && (wall_s > 0.0 && wall_s <= 86400.0)
+                            && (s.unknown_bits == 0ULL);
         return s;
     }
 
 private:
     struct Sample { double t; double w; double c; double mhz; };
+    std::mutex mu_;
     bool inited_ = false;
+    bool nvml_inited_ = false;
     bool available_ = false;
     void* lib_ = nullptr;
     void* dev_ = nullptr;
+    void* f_shutdown_ = nullptr;
     void* f_pwr_ = nullptr;
     void* f_tmp_ = nullptr;
     void* f_clk_ = nullptr;
+    void* f_thr_ = nullptr;
+    uint64_t throttle_mask_or_ = 0ULL;
+    uint32_t throttle_ok_samples_ = 0u;
+    uint32_t throttle_fail_samples_ = 0u;
+    uint32_t getter_fail_samples_ = 0u;
     std::atomic<bool> running_{false};
     std::thread thr_;
     std::chrono::steady_clock::time_point t_start_{};
@@ -309,10 +391,69 @@ private:
 };
 
 // ----------------------------------------------------------------------------
+// Hardened Regular-File Open (O_NOFOLLOW + Ancestor Walk + fstat S_ISREG)
+// ----------------------------------------------------------------------------
+
+inline int open_regular_nofollow(const std::string& path, struct stat* out_st = nullptr) noexcept {
+    if (path.empty()) return -1;
+    const bool is_abs = (path[0] == '/');
+    int cur_fd = open(is_abs ? "/" : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (cur_fd < 0) return -1;
+
+    std::vector<std::string> comps;
+    size_t i = is_abs ? 1u : 0u;
+    while (i < path.size()) {
+        while (i < path.size() && path[i] == '/') ++i;
+        if (i >= path.size()) break;
+        size_t j = i;
+        while (j < path.size() && path[j] != '/') ++j;
+        const std::string tok = path.substr(i, j - i);
+        if (tok == ".." || tok == ".") {
+            close(cur_fd);
+            return -1;
+        }
+        comps.push_back(tok);
+        i = j;
+    }
+    if (comps.empty()) {
+        close(cur_fd);
+        return -1;
+    }
+    for (size_t c = 0u; c + 1u < comps.size(); ++c) {
+        const int next_fd = openat(cur_fd, comps[c].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        close(cur_fd);
+        if (next_fd < 0) return -1;
+        cur_fd = next_fd;
+    }
+    const int leaf_fd = openat(cur_fd, comps.back().c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    close(cur_fd);
+    if (leaf_fd < 0) return -1;
+    struct stat st{};
+    if (fstat(leaf_fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(leaf_fd);
+        return -1;
+    }
+    if (out_st) *out_st = st;
+    return leaf_fd;
+}
+
+inline bool verify_regular_unchanged(int fd, const struct stat& before) noexcept {
+    struct stat after{};
+    if (fstat(fd, &after) != 0 || !S_ISREG(after.st_mode)) return false;
+    return (after.st_dev == before.st_dev) && (after.st_ino == before.st_ino) &&
+           (after.st_size == before.st_size) &&
+           (after.st_mtim.tv_sec == before.st_mtim.tv_sec) &&
+           (after.st_mtim.tv_nsec == before.st_mtim.tv_nsec) &&
+           (after.st_ctim.tv_sec == before.st_ctim.tv_sec) &&
+           (after.st_ctim.tv_nsec == before.st_ctim.tv_nsec);
+}
+
+// ----------------------------------------------------------------------------
 // Exact Sparse-Linear / Expert Pointer Arithmetic Helpers
 // ----------------------------------------------------------------------------
 
-inline bool pread_exact(int fd, void* dst, size_t bytes, uint64_t off) noexcept {
+inline bool pread_exact(int fd, void* dst, size_t bytes, uint64_t off, uint64_t file_limit = UINT64_MAX) noexcept {
+    if (off > file_limit || static_cast<uint64_t>(bytes) > file_limit - off) return false;
     auto* p = reinterpret_cast<uint8_t*>(dst);
     size_t got = 0u;
     while (got < bytes) {

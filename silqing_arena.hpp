@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Silqing V1: Bare-Metal sm_86 + i9 AVX-512 B*=2 Form B Static Arena,
+// Silqing 2.0: Bare-Metal sm_86 + i9 AVX-512 B*=2 Form B Static Arena,
 // Zero-Anchor .slqi Wire Format, Canonical 0-ULP Reduction Trees, SECDED+IRIS Canary,
 // HYST_2 3x Loop Cache, 1-Pass Loop-Window Collapse, & Riccati Contraction Guard.
 //
@@ -119,7 +119,7 @@ static constexpr uint64_t P8_CANARY_TELEMETRY_BYTES     = 65536ULL;             
 static constexpr uint64_t CUDA_DRIVER_MARGIN_BYTES      = 267386880ULL;           // 255 MiB
 static constexpr uint64_t MAX_TOTAL_VRAM_CAP_BYTES      = 6657199308ULL;          // 6.200 GiB
 
-// HYST_2 (Monna 2^7=128 Ultrametric Ball Cohesion + High-Margin Chatter Suppression), Crossover B*, Woodbury, & Riccati Contraction
+// HYST_2 (Monna 2^7=128 + High-Margin Chatter Suppression), Crossover B*, Woodbury, & Riccati Contraction
 static constexpr uint32_t HYST2_MIN_ONTIME_STEPS        = 24u;
 static constexpr uint32_t HYST2_LOOP_WEIGHT             = 3u;
 static constexpr uint32_t HYST2_EDGE_WEIGHT             = 1u;
@@ -137,14 +137,14 @@ static constexpr uint32_t WOODBURY_RANK                 = 8u;
 static constexpr size_t   WOODBURY_CONST_BYTES          = 256u;
 static constexpr double   RICCATI_RHO_STAR              = 0.6180339887498949;
 static constexpr double   RICCATI_RHO_MAX               = 0.618034;
-static constexpr float    RICCATI_STEP_RATIO_MAX        = 1.5f;
+static constexpr float    S164_STEP_RATIO_MAX           = 1.5f;
 static constexpr float    EXIT_COS_MIN                  = 0.75f;
 static constexpr float    DUAL_AXIS_BETA_MIN            = 0.55f;                   // 11/20
 static constexpr uint32_t PLC_SCAN_CYCLE_NS             = 33333u;
 static constexpr uint32_t IRIS_WEYL_MIX                 = 0x9E3779B9u;
 static constexpr uint32_t BATCH_ENVELOPE_MAX            = 16u;
 
-// Pre-Gate Router Predictor Geometry
+// lookahead Pre-Gate Router Predictor Geometry
 static constexpr uint32_t P223A_PRED_HIDDEN             = 128u;
 static constexpr uint64_t P223A_PRED_PARAMS_ALL_24L     = 24ULL * (HIDDEN_SIZE * P223A_PRED_HIDDEN + P223A_PRED_HIDDEN * N_EXPERTS); // 7,471,104 params (~14.94 MB if full, or <1.2 MiB quantized/shared)
 
@@ -215,7 +215,7 @@ enum class ValidationError : int32_t {
     ERR_DED_SAFE_HALT = -212,
     ERR_IRIS_MISMATCH = -213,
     ERR_RICCATI_RHO_GE_LIMIT = -214,
-    ERR_RICCATI_STEP_DIVERGENCE = -215,
+    ERR_S164_STEP_DIVERGENCE = -215,
     ERR_LOOP_K_INVALID = -216,
     ERR_BAD_TOKEN_ID = -217,
     ERR_BAD_CRC32 = -218,
@@ -368,10 +368,10 @@ struct SilqingArenaLayout {
     uint64_t sz_p7_static_scratch;
     uint64_t sub_h_cur_f32;
     uint64_t sub_h_tmp_f32;
-    uint64_t sub_h_pre_loop_f32;       // P223c 1-pass (H_pre)
-    uint64_t sub_b_pre_loop_f32;       // P223c 1-pass (B_pre, <= 4 block slots)
-    uint64_t sub_prev_h_f32;           // P223c 1-pass ping-pong (prev_h)
-    uint64_t sub_prev_b_f32;           // P223c 1-pass ping-pong (prev_block_states, <= 4 block slots)
+    uint64_t sub_h_pre_loop_f32;       // 1-pass (H_pre)
+    uint64_t sub_b_pre_loop_f32;       // 1-pass (B_pre, <= 4 block slots)
+    uint64_t sub_prev_h_f32;           // 1-pass ping-pong (prev_h)
+    uint64_t sub_prev_b_f32;           // 1-pass ping-pong (prev_block_states, <= 4 block slots)
     uint64_t sub_block_states_f32;     // <= 8 block slots * B * 2304
     uint64_t sub_q_f32;
     uint64_t sub_k_f32;
@@ -1010,6 +1010,7 @@ inline WatchdogAction evaluate_canary_watchdog(
     uint32_t expected_iris_crc,
     bool check_iris
 ) noexcept {
+    if (canary.poisoned_u32 > 0u) return WatchdogAction::SAFE_HALT_DED_ROLLBACK;
     if (canary.ded_count_u32 > 0u) return WatchdogAction::SAFE_HALT_DED_ROLLBACK;
     if (check_iris && canary.iris_runtime_crc_u32 != expected_iris_crc) {
         return WatchdogAction::SAFE_HALT_DED_ROLLBACK;
@@ -1215,8 +1216,8 @@ inline ValidationError evaluate_riccati_adaptive_halt(
         }
     }
     if (!std::isfinite(out_cos) || !std::isfinite(out_step_ratio) ||
-        out_step_ratio >= RICCATI_STEP_RATIO_MAX || out_cos < EXIT_COS_MIN) {
-        return ValidationError::ERR_RICCATI_STEP_DIVERGENCE;
+        out_step_ratio >= S164_STEP_RATIO_MAX || out_cos < EXIT_COS_MIN) {
+        return ValidationError::ERR_S164_STEP_DIVERGENCE;
     }
     if (pass_idx == MAX_LOOP_PASSES) {
         out_should_halt = true;
@@ -1245,13 +1246,15 @@ constexpr uint32_t monna_ball_idx(uint32_t e) noexcept {
     return monna7_u32(e & 127u) >> 3u;
 }
 
-// Stage-2 contractive Riccati-Cayley extrapolation damper on p >= 3 (K=4, K=5)
-// Computes h_next = h_prev + eta_p * guard * Q_Cayley(alpha) * Pi_keep(f_raw - h_prev)
+// Stage-2 + V2 contractive Riccati-Cayley extrapolation damper on p >= 3
+// At p == 3 (contract_keep_scale == 1.0, rho_total_guard == 0.0): preserves d_keep 1.0x and
+// projects perpendicular Woodbury correction strictly out of Q_keep (S97 zero-leak <= 1e-6).
+// At p >= 4: contracts keep+perp by contract_keep_scale and total-step rho_total_guard < 0.618.
 inline void apply_riccati_cayley_extrapolation_f32(
     const float* h_prev,
     const float* f_raw,
     const float* prev_delta,
-    const float* q_keep_col64, // [dim, 64] row-major orthonormal basis (or nullptr => identity)
+    const float* q_keep_col64, // [dim, rank_keep] row-major orthonormal basis (or nullptr => identity)
     const float* u8,           // [dim, 8] or nullptr
     const float* v8,           // [dim, 8] or nullptr
     const float* inv64,        // [8, 8] or nullptr
@@ -1260,33 +1263,39 @@ inline void apply_riccati_cayley_extrapolation_f32(
     uint32_t rank_keep,
     float eta_p,
     float alpha_cay,
-    float rho_guard
+    float rho_guard,
+    float contract_keep_scale = 1.0f,
+    float rho_total_guard = 0.0f
 ) noexcept {
-    std::vector<float> delta(dim), proj(dim, 0.0f), sq_proj(dim), sq_pd(dim);
+    std::vector<float> delta(dim), proj(dim, 0.0f), d_keep(dim, 0.0f), cand_perp(dim, 0.0f), sq_proj(dim), sq_pd(dim);
     for (size_t i = 0u; i < dim; ++i) {
         delta[i] = f_raw[i] - h_prev[i];
+        proj[i] = delta[i];
         sq_pd[i] = (prev_delta != nullptr) ? (prev_delta[i] * prev_delta[i]) : 0.0f;
     }
-    if (q_keep_col64 != nullptr && rank_keep > 0u) {
-        std::vector<double> coeffs(rank_keep, 0.0);
-        for (uint32_t r = 0u; r < rank_keep; ++r) {
-            double acc = 0.0;
-            for (size_t i = 0u; i < dim; ++i) acc += double(q_keep_col64[i * rank_keep + r]) * double(delta[i]);
-            coeffs[r] = acc;
+    auto project_out_qkeep = [&](std::vector<float>& vec) {
+        if (q_keep_col64 == nullptr || rank_keep == 0u) return;
+        for (int gs = 0; gs < 2; ++gs) {
+            std::vector<double> coeffs(rank_keep, 0.0);
+            for (uint32_t r = 0u; r < rank_keep; ++r) {
+                double acc = 0.0;
+                for (size_t i = 0u; i < dim; ++i) acc += double(q_keep_col64[i * rank_keep + r]) * double(vec[i]);
+                coeffs[r] = acc;
+            }
+            for (size_t i = 0u; i < dim; ++i) {
+                double sub = 0.0;
+                for (uint32_t r = 0u; r < rank_keep; ++r) sub += double(q_keep_col64[i * rank_keep + r]) * coeffs[r];
+                vec[i] = static_cast<float>(double(vec[i]) - sub);
+            }
         }
-        for (size_t i = 0u; i < dim; ++i) {
-            double acc = 0.0;
-            for (uint32_t r = 0u; r < rank_keep; ++r) acc += double(q_keep_col64[i * rank_keep + r]) * coeffs[r];
-            proj[i] = static_cast<float>(acc);
-        }
-    } else {
-        proj = delta;
-    }
+    };
+    project_out_qkeep(proj);
+    for (size_t i = 0u; i < dim; ++i) d_keep[i] = delta[i] - proj[i];
     for (size_t i = 0u; i < dim; ++i) sq_proj[i] = proj[i] * proj[i];
     const float n_proj = std::sqrt(canonical_tree_sum_block128_f32(sq_proj.data(), dim));
+    const float n_pd = (prev_delta != nullptr) ? std::sqrt(canonical_tree_sum_block128_f32(sq_pd.data(), dim)) : 0.0f;
     float scale = eta_p;
     if (prev_delta != nullptr && rho_guard > 0.0f) {
-        const float n_pd = std::sqrt(canonical_tree_sum_block128_f32(sq_pd.data(), dim));
         const float max_step = rho_guard * n_pd;
         if (n_proj > 1.0e-12f && (scale * n_proj) > max_step) {
             scale = max_step / n_proj;
@@ -1304,13 +1313,329 @@ inline void apply_riccati_cayley_extrapolation_f32(
         for (size_t i = 0u; i < dim; ++i) {
             double corr = 0.0;
             for (uint32_t j = 0u; j < WOODBURY_RANK; ++j) corr += double(u8[i * WOODBURY_RANK + j]) * inv_vTx[j];
-            const float cay = static_cast<float>(double(proj[i]) - double(alpha_cay) * corr);
-            h_next_out[i] = h_prev[i] + scale * cay;
+            cand_perp[i] = static_cast<float>(double(scale) * (double(proj[i]) - double(alpha_cay) * corr));
         }
     } else {
-        for (size_t i = 0u; i < dim; ++i) h_next_out[i] = h_prev[i] + scale * proj[i];
+        for (size_t i = 0u; i < dim; ++i) cand_perp[i] = scale * proj[i];
+    }
+    project_out_qkeep(cand_perp);
+    std::vector<float> step_vec(dim, 0.0f), sq_step(dim, 0.0f);
+    for (size_t i = 0u; i < dim; ++i) {
+        step_vec[i] = contract_keep_scale * d_keep[i] + cand_perp[i];
+        sq_step[i] = step_vec[i] * step_vec[i];
+    }
+    float total_sc = 1.0f;
+    if (prev_delta != nullptr && rho_total_guard > 0.0f) {
+        const float n_step = std::sqrt(canonical_tree_sum_block128_f32(sq_step.data(), dim));
+        if (n_step > 1.0e-12f && n_step > rho_total_guard * n_pd) {
+            total_sc = (rho_total_guard * n_pd) / n_step;
+        }
+    }
+    for (size_t i = 0u; i < dim; ++i) h_next_out[i] = h_prev[i] + total_sc * step_vec[i];
+}
+
+// V2 Carry-free SWAR two's-complement negation for 8 packed bytes strictly in [1..127] (selftest-contract-only helper; runtime dpbusd handles full signed INT8 including 0x00)
+constexpr bool swar127_in_domain_u64(uint64_t packed_bytes) noexcept {
+    return ((packed_bytes & 0x8080808080808080ULL) == 0ULL) &&
+           (((packed_bytes - 0x0101010101010101ULL) & (~packed_bytes) & 0x8080808080808080ULL) == 0ULL);
+}
+
+constexpr uint64_t swar_negate_u64_127(uint64_t packed_bytes) noexcept {
+    if (!swar127_in_domain_u64(packed_bytes)) return 0ULL;
+    return (~packed_bytes) + 0x0101010101010101ULL;
+}
+
+constexpr bool swar_negate_u64_127_checked(uint64_t packed_bytes, uint64_t& out) noexcept {
+    if (!swar127_in_domain_u64(packed_bytes)) {
+        out = 0ULL;
+        return false;
+    }
+    out = (~packed_bytes) + 0x0101010101010101ULL;
+    return true;
+}
+
+// V2 ClassLRU continuous exponential CRF(half_life=128) per-step decay used at runtime in begin_hyst2_layer()
+inline double crf_decay_rate(uint32_t half_life = 128u) noexcept {
+    return std::exp(-0.6931471805599453 / static_cast<double>(half_life > 0u ? half_life : 128u));
+}
+
+// Selftest-contract-only discrete 8-tier CRF curve (age_steps >> 6); runtime begin_hyst2_layer() applies crf_decay_rate(128u) directly
+constexpr double crf_8tier_mult(uint32_t age_steps) noexcept {
+    constexpr double kTiers[8] = {
+        1.0, 0.7071067811865476, 0.5, 0.3535533905932738,
+        0.25, 0.1767766952966369, 0.125, 0.08838834764831845
+    };
+    // 2^(-tier/2) steps: tier = age_steps >> 6 aligns half-life 128 with tier=2 (0.5)
+    const uint32_t tier = (age_steps >> 6) < 7u ? (age_steps >> 6) : 7u;
+    return kTiers[tier];
+}
+
+// Non-tautological physical HYST_2 Kirchhoff & arena conservation audit
+template <size_t Layers, size_t Experts>
+inline uint64_t verify_hyst2_kirchhoff_invariants(
+    const bool (&is_hot)[Layers][Experts],
+    const int32_t (&eid_to_slot)[Layers][Experts],
+    const uint16_t (&hot_slot_eid)[Layers][Experts],
+    const uint64_t (&hot_slot_vram_off)[Layers][Experts],
+    const uint64_t (&host_exp_sz)[Layers][Experts],
+    const uint32_t (&hot_cap)[Layers],
+    uint32_t expected_total_hot,
+    uint64_t p4_vram_budget
+) noexcept {
+    uint64_t violations = 0ULL;
+    uint64_t counted_hot = 0ULL;
+    struct VramSpan { uint64_t off; uint64_t end; };
+    std::vector<VramSpan> spans;
+    spans.reserve(expected_total_hot + 16u);
+    for (size_t l = 0u; l < Layers; ++l) {
+        const uint32_t cap = hot_cap[l];
+        if (cap > Experts) {
+            ++violations;
+            continue;
+        }
+        uint32_t layer_hot = 0u;
+        for (size_t e = 0u; e < Experts; ++e) {
+            if (is_hot[l][e]) {
+                ++layer_hot;
+                const int32_t slot = eid_to_slot[l][e];
+                if (slot < 0 || static_cast<uint32_t>(slot) >= cap ||
+                    hot_slot_eid[l][slot] != static_cast<uint16_t>(e)) {
+                    ++violations;
+                }
+            } else if (eid_to_slot[l][e] != -1) {
+                ++violations;
+            }
+        }
+        if (layer_hot != cap) ++violations;
+        for (uint32_t s = 0u; s < cap; ++s) {
+            const uint16_t eid = hot_slot_eid[l][s];
+            if (eid >= Experts || !is_hot[l][eid] || eid_to_slot[l][eid] != static_cast<int32_t>(s)) {
+                ++violations;
+                continue;
+            }
+            const uint64_t sz = host_exp_sz[l][eid];
+            const uint64_t off = hot_slot_vram_off[l][s];
+            if (sz == 0ULL || off > p4_vram_budget || sz > p4_vram_budget - off) {
+                ++violations;
+            } else {
+                spans.push_back({off, off + sz});
+            }
+        }
+        counted_hot += layer_hot;
+    }
+    if (counted_hot != static_cast<uint64_t>(expected_total_hot)) {
+        ++violations;
+    }
+    std::sort(spans.begin(), spans.end(), [](const VramSpan& a, const VramSpan& b) {
+        if (a.off != b.off) return a.off < b.off;
+        return a.end < b.end;
+    });
+    for (size_t i = 1u; i < spans.size(); ++i) {
+        if (spans[i].off < spans[i - 1u].end) {
+            ++violations;
+        }
+    }
+    return violations;
+}
+
+// V2 LoopCD-Hidden pre-coda extrapolation with Goodfire outlier-channel FP32 guard
+inline void loopcd_hidden_extrap_cpu(
+    const float* h_prev,
+    const float* h_cur,
+    float* h_out,
+    size_t dim,
+    float omega,
+    float outlier_rms_thresh = 8.0f
+) {
+    if (omega == 0.0f) {
+        std::memcpy(h_out, h_cur, dim * sizeof(float));
+        return;
+    }
+    std::vector<float> sq(dim);
+    for (size_t i = 0u; i < dim; ++i) sq[i] = h_cur[i] * h_cur[i];
+    const float rms = std::sqrt(canonical_tree_sum_block128_f32(sq.data(), dim) / static_cast<float>(dim) + RMS_NORM_EPS);
+    const float lim = (outlier_rms_thresh > 0.0f) ? (outlier_rms_thresh * rms) : 1.0e30f;
+    for (size_t i = 0u; i < dim; ++i) {
+        const float d = (std::fabs(h_cur[i]) > lim) ? 0.0f : (h_cur[i] - h_prev[i]);
+        h_out[i] = h_cur[i] + omega * d;
     }
 }
+
+// ----------------------------------------------------------------------------
+// Silqing 2.0: Full-128D H_8 x Had.16.3 Quantized KV Ring Layout
+// ----------------------------------------------------------------------------
+
+enum class KVMode : uint32_t {
+    FP32_EXACT     = 0u, // 8192 B/tok/pass-layer (exact Form-B parity anchor)
+    HAD163_3BK_2BV = 1u, // 656 B/tok/pass-layer (41/16 = 2.5625 bpw, 6.2439x vs BF16)
+    HAD163_3BK_3BV = 2u  // 784 B/tok/pass-layer (49/16 = 3.0625 bpw, 5.2245x vs BF16)
+};
+
+static constexpr uint16_t HAD163_ROW_NEG_MASKS[16] = {
+    0x0000u, 0xAAAAu, 0xCCCCu, 0x6666u, 0xF0F0u, 0x5A5Au, 0x3C3Cu, 0x9696u,
+    0xFF00u, 0x17E8u, 0x8B74u, 0x639Cu, 0x2DD2u, 0xC53Au, 0x59A6u, 0xB14Eu
+};
+
+static constexpr uint32_t KV_K3_HEAD_BYTES    = 49u;  // 48 B packed 3b + 1 B FP8 E4M3FN scale
+static constexpr uint32_t KV_V2_HEAD_BYTES    = 33u;  // 32 B packed 2b + 1 B FP8 E5M2 scale
+static constexpr uint32_t KV_V3_HEAD_BYTES    = 49u;  // 48 B packed 3b + 1 B FP8 E4M3FN scale
+static constexpr uint32_t KV_3B2B_TOK_BYTES   = N_KV_HEADS * (KV_K3_HEAD_BYTES + KV_V2_HEAD_BYTES); // 656 B
+static constexpr uint32_t KV_3B3B_TOK_BYTES   = N_KV_HEADS * (KV_K3_HEAD_BYTES + KV_V3_HEAD_BYTES); // 784 B
+static constexpr uint32_t KV_BF16_TOK_BYTES   = 2u * KV_DIM * 2u;                                     // 4096 B
+static constexpr uint32_t KV_FP32_TOK_BYTES   = 2u * KV_DIM * 4u;                                     // 8192 B
+static constexpr uint32_t KV_RHT_D_SEED_BASE  = 232100u;
+static constexpr uint32_t KV_RHT_S_SEED_BASE  = 232300u;
+
+constexpr uint64_t kv_bytes_per_tok_layer(KVMode mode) noexcept {
+    return (mode == KVMode::HAD163_3BK_2BV) ? uint64_t(KV_3B2B_TOK_BYTES)
+         : ((mode == KVMode::HAD163_3BK_3BV) ? uint64_t(KV_3B3B_TOK_BYTES)
+                                             : uint64_t(KV_FP32_TOK_BYTES));
+}
+
+constexpr uint32_t kv_pass_layer_to_phys(uint32_t cache_l) noexcept {
+    return (cache_l < NUM_LAYERS) ? cache_l : (LOOP_START + ((cache_l - NUM_LAYERS) % 12u));
+}
+
+constexpr bool kv_pass_layer_is_full(uint32_t cache_l) noexcept {
+    return (kv_pass_layer_to_phys(cache_l) % 6u) == 5u;
+}
+
+constexpr bool kv_pos_in_bounds(int64_t pos, uint32_t t_cap) noexcept {
+    return (pos >= 0LL) && (static_cast<uint64_t>(pos) < static_cast<uint64_t>(t_cap));
+}
+
+constexpr SilqingArenaLayout compute_silqing_arena_layout_v2(
+    uint32_t t_max,
+    uint32_t batch_cap,
+    KVMode kv_mode,
+    WireVariant wire_variant,
+    bool include_driver_margin
+) noexcept {
+    SilqingArenaLayout lay{};
+    lay.t_max = t_max;
+    lay.wire_variant = wire_variant;
+    lay.collapse_kv_1pass = false;
+    lay.include_driver_margin = include_driver_margin;
+
+    uint64_t cur = 0ULL;
+    lay.off_p0_quant_attn = cur;
+    lay.sz_p0_quant_attn = 314523648ULL;
+    cur += lay.sz_p0_quant_attn;
+
+    lay.off_p1_168_bf16_wo = cur;
+    lay.sz_p1_168_bf16_wo = 169869312ULL;
+    cur += lay.sz_p1_168_bf16_wo;
+
+    lay.off_p2_small_backbone = cur;
+    lay.sz_p2_small_backbone = SMALL_BACKBONE_EXACT_BYTES;
+    cur += lay.sz_p2_small_backbone;
+
+    lay.off_p3_lm_head_g32 = cur;
+    lay.sz_p3_lm_head_g32 = LM_HEAD_G32_BYTES;
+    cur += lay.sz_p3_lm_head_g32;
+
+    // Exact-pass K=3 heterogeneous full (8) + sliding (40) KV ring scaled by batch_cap
+    const uint64_t b_cap = (batch_cap == 0u) ? 1ULL : uint64_t(batch_cap);
+    const uint64_t kv_tok_b = kv_bytes_per_tok_layer(kv_mode);
+    const uint64_t sl_len = (t_max < SLIDING_WINDOW) ? uint64_t(t_max) : uint64_t(SLIDING_WINDOW);
+    const uint64_t one_layer_kv_tot = (8ULL * uint64_t(t_max) + 40ULL * sl_len) * kv_tok_b;
+    const uint64_t conv_bytes = 48ULL * b_cap * (2ULL * KV_DIM + 2ULL * HIDDEN_SIZE) * (SCONV_K - 1u) * 4ULL;
+    lay.sz_p5_kv_conv_ring = one_layer_kv_tot * b_cap + conv_bytes;
+
+    lay.sz_p7_static_scratch = P7_STATIC_SCRATCH_BYTES;
+    lay.sz_p8_canary = P8_CANARY_TELEMETRY_BYTES;
+
+    const uint64_t drv = include_driver_margin ? CUDA_DRIVER_MARGIN_BYTES : 0ULL;
+    const uint64_t fixed_vram = cur + lay.sz_p5_kv_conv_ring + lay.sz_p7_static_scratch + lay.sz_p8_canary + drv;
+    const uint64_t p4_budget = (MAX_TOTAL_VRAM_CAP_BYTES > fixed_vram) ? (MAX_TOTAL_VRAM_CAP_BYTES - fixed_vram) : 0ULL;
+
+    const uint64_t cost_l0_19 = (wire_variant == WireVariant::ZERO_TABLE_SOA_3125BPW)
+        ? EXPERT_3125BPW_SOA_BYTES : EXPERT_30BPW_BYTES;
+    const uint64_t cost_l20_23 = (wire_variant == WireVariant::UNIFORM_H1_30BPW)
+        ? EXPERT_30BPW_BYTES : EXPERT_45BPW_G32_BYTES;
+
+    struct Cand { uint32_t score_num; uint32_t layer; uint64_t cost; };
+    Cand cands[TOTAL_EXPERTS]{};
+    for (uint32_t l = 0u; l < NUM_LAYERS; ++l) {
+        const uint32_t mult = (l >= LOOP_START && l < LOOP_END) ? HYST2_LOOP_WEIGHT : HYST2_EDGE_WEIGHT;
+        const uint64_t c = (l >= 20u) ? cost_l20_23 : cost_l0_19;
+        const uint64_t c_kib = c / 1024ULL;
+        for (uint32_t e = 0u; e < N_EXPERTS; ++e) {
+            const uint32_t idx = l * N_EXPERTS + e;
+            cands[idx].score_num = static_cast<uint32_t>((uint64_t(mult) * 1000000000ULL) / (uint64_t(e + 1u) * c_kib));
+            cands[idx].layer = l;
+            cands[idx].cost = c;
+        }
+    }
+    uint32_t lo_s = 0u, hi_s = 2000000u;
+    for (int it = 0; it < 26; ++it) {
+        const uint32_t mid = lo_s + ((hi_s - lo_s) >> 1);
+        uint64_t sum_c = 0ULL;
+        for (uint32_t i = 0u; i < TOTAL_EXPERTS; ++i) {
+            if (cands[i].score_num >= mid) sum_c += cands[i].cost;
+        }
+        if (sum_c <= p4_budget) hi_s = mid;
+        else lo_s = mid + 1u;
+    }
+    uint64_t used_p4 = 0ULL;
+    uint32_t l_cnt[NUM_LAYERS]{};
+    uint32_t tot_hot = 0u;
+    for (uint32_t i = 0u; i < TOTAL_EXPERTS; ++i) {
+        if (cands[i].score_num >= hi_s && used_p4 + cands[i].cost <= p4_budget) {
+            used_p4 += cands[i].cost;
+            l_cnt[cands[i].layer] += 1u;
+            tot_hot += 1u;
+        }
+    }
+    for (uint32_t d = 1u; d <= 64u && hi_s >= d; ++d) {
+        const uint32_t thr_next = hi_s - d;
+        for (uint32_t i = 0u; i < TOTAL_EXPERTS; ++i) {
+            if (cands[i].score_num == thr_next && used_p4 + cands[i].cost <= p4_budget) {
+                used_p4 += cands[i].cost;
+                l_cnt[cands[i].layer] += 1u;
+                tot_hot += 1u;
+            }
+        }
+    }
+
+    lay.off_p4_hot_experts = cur;
+    lay.sz_p4_hot_experts = used_p4;
+    lay.hot_slots_total = tot_hot;
+    lay.hot_slots_prefix = l_cnt[0];
+    lay.hot_slots_loop = l_cnt[LOOP_START];
+    lay.hot_slots_exit18 = l_cnt[18];
+    lay.hot_slots_exit20 = l_cnt[20];
+    cur += used_p4;
+
+    lay.off_p5_kv_conv_ring = cur;
+    cur += lay.sz_p5_kv_conv_ring;
+    lay.off_p7_static_scratch = cur;
+    cur += lay.sz_p7_static_scratch;
+    lay.off_p8_canary = cur;
+    cur += lay.sz_p8_canary;
+
+    lay.total_vram_arena_bytes = cur;
+    lay.total_vram_with_driver_bytes = cur + drv;
+    lay.cold_slots_total = TOTAL_EXPERTS - tot_hot;
+    lay.cold_ram_bank_bytes = (20ULL * N_EXPERTS * cost_l0_19 + 4ULL * N_EXPERTS * cost_l20_23);
+    lay.embed_ram_bytes = PADDED_VOCAB_SIZE * HIDDEN_SIZE * 2ULL;
+    lay.total_pinned_ram_bytes = lay.cold_ram_bank_bytes + lay.embed_ram_bytes;
+    return lay;
+}
+
+static constexpr SilqingArenaLayout kArenaBF16_T32K =
+    compute_silqing_arena_layout(32768u, WireVariant::ZERO_TABLE_SOA_3125BPW, false, true);
+static constexpr SilqingArenaLayout kArenaHad163_3b2b_T32K =
+    compute_silqing_arena_layout_v2(32768u, 1u, KVMode::HAD163_3BK_2BV, WireVariant::ZERO_TABLE_SOA_3125BPW, true);
+static constexpr SilqingArenaLayout kArenaHad163_3b3b_T32K =
+    compute_silqing_arena_layout_v2(32768u, 1u, KVMode::HAD163_3BK_3BV, WireVariant::ZERO_TABLE_SOA_3125BPW, true);
+static constexpr SilqingArenaLayout kArenaHad163_3b2b_T128K =
+    compute_silqing_arena_layout_v2(131072u, 1u, KVMode::HAD163_3BK_2BV, WireVariant::ZERO_TABLE_SOA_3125BPW, true);
+
+static_assert(kArenaHad163_3b2b_T32K.total_vram_with_driver_bytes <= MAX_TOTAL_VRAM_CAP_BYTES, "Silqing 2.0 3b/2b T=32K must fit <= 6.2 GiB");
+static_assert(kArenaHad163_3b3b_T32K.total_vram_with_driver_bytes <= MAX_TOTAL_VRAM_CAP_BYTES, "Silqing 2.0 3b/3b T=32K must fit <= 6.2 GiB");
+static_assert(kArenaHad163_3b2b_T128K.total_vram_with_driver_bytes <= MAX_TOTAL_VRAM_CAP_BYTES, "Silqing 2.0 3b/2b T=128K must fit <= 6.2 GiB");
+static_assert(kArenaHad163_3b2b_T32K.hot_slots_total > kArenaBF16_T32K.hot_slots_total + 250u, "Silqing 2.0 3b/2b T=32K must free >= 250 hot experts vs BF16 KV");
 
 } // namespace silqing
 

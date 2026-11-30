@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-// Silqing V1: Bare-Metal CUDA sm_86 Compute & Safety Kernels.
+// Silqing 2.0: Bare-Metal CUDA sm_86 Compute & Safety Kernels.
 //
-// Built on SiliGemma 1.0 (Moissanite-Labs/siligemma) and extended for Inkling-2-Mini Loop + Form B:
+// Ported from SiliGemma 1.0 and extended for Inkling-2-Mini Loop + Form B:
 //   - Canonical 128-lane 0-ULP binary tree reduction matching AVX-512 & CPU bit-for-bit
 //   - Zero-table A_16 3.125 bpw bit-planed & 4.5 bpw g=32 [16,11,4] SECDED + IRIS SafeHalt
 //   - Fused RMSNorm + H_4 + 22-bit radix-128 3-limb dp4a22 & sm_86 mma.sync.m16n8k16
 //   - Hoisted 256 B c_wb_inv_256b 8x8 Cayley-Woodbury state transform
 //   - Inkling2Loop sconv_k4, QK/Rel L2Clip + LogScale, RelBias + AttnSink split attention,
-//     attn_res, lookahead router prefetch, Cayley-damped loop gate, & Riccati halt
+//     attn_res, router+predictor prefetch, Cayley-damped loop gate, & Riccati halt
 //   - Enforces <= 48 regs, 0 B stack, 0 B spill, 0 SASS LDL/STL across ALL kernels.
 
 #ifndef SILQING_KERNELS_SM86_CU_INCLUDED
@@ -1782,7 +1782,7 @@ void qkv_l2clip_logscale_kv_write_sm86(
             for (int st = 1; st <= 8; st <<= 1) rss += __shfl_xor_sync(0x0000FFFFu, rss, st);
             const float rnrm = sqrtf(rss + 1.0e-12f);
             const float r_cap = (rel_clip_bf16 != nullptr) ? bf16_bits_to_f32_dev(rel_clip_bf16[h]) : REL_L2_CLIP_THRESH;
-            rel_io[h * D_REL + tid] = rv * ((rnrm > r_cap) ? (r_cap / rnrm) : 1.0f);
+            rel_io[h * D_REL + tid] = rv * ((rnrm > r_cap) ? (r_cap / rnrm) : 1.0f) * log_sc;
         }
     } else if (bidx < (N_Q_HEADS + N_KV_HEADS)) {
         const uint32_t kvh = bidx - N_Q_HEADS;
@@ -1854,9 +1854,9 @@ void attention_relbias_sink_split_sm86(
             kv_cache_bf16[static_cast<uint64_t>(slot) * kv_stride + kvh * HEAD_DIM + d]);
         float score = tree_reduce_128_sm86(qd * kd, sm_warp4);
         if (rel_head != nullptr && rel_proj_bf16 != nullptr) {
-            const uint32_t dist = min(seq_pos - t, REL_EXTENT - 1u);
+            const uint32_t dist = seq_pos - t;
             float rb = 0.0f;
-            if (d < D_REL) {
+            if (dist < REL_EXTENT && d < D_REL) {
                 rb = rel_head[qh * D_REL + d] *
                      bf16_bits_to_f32_dev(rel_proj_bf16[static_cast<uint64_t>(dist) * D_REL + d]);
             }
@@ -2156,7 +2156,7 @@ void moe_router_topk8_prefetch_sm86(
     }
 }
 
-// Pre-gate router predictor (2304 -> 128 ReLU -> 128 scores) emitting lookahead cold prefetch bitmap
+// pre-gate router predictor (2304 -> 128 ReLU -> 128 scores) emitting lookahead cold prefetch bitmap
 __global__ __launch_bounds__(128, 10)
 void p223a_router_predictor_sm86(
     const float* __restrict__ h_in,
@@ -2279,7 +2279,7 @@ void riccati_adaptive_halt_epilogue_sm86(
         const bool k_invalid = (pass_idx < MIN_LOOP_PASSES || pass_idx > MAX_LOOP_PASSES);
         const bool diverged = (!isfinite(rho_hat) || (prev_delta != nullptr && rho_hat >= static_cast<float>(RICCATI_RHO_MAX)) ||
                                !isfinite(cos_v) || !isfinite(step_ratio) ||
-                               step_ratio >= RICCATI_STEP_RATIO_MAX || cos_v < EXIT_COS_MIN);
+                               step_ratio >= S164_STEP_RATIO_MAX || cos_v < EXIT_COS_MIN);
         if (k_invalid || diverged) {
             if (canary != nullptr) {
                 canary->refusal_work_count_u32 += 1u;
@@ -2302,7 +2302,7 @@ void riccati_adaptive_halt_epilogue_sm86(
     }
 }
 
-// Vectorized F32 -> dual-BF16 split (hi + lo = 15+ bits precision on wo_ud MMA)
+// Stage-2 vectorized F32 -> dual-BF16 split (hi + lo = 15+ bits precision on wo_ud MMA)
 __global__ __launch_bounds__(128, 12)
 void quant_f32_to_bf16_pair_sm86(
     const float* __restrict__ src_f32,
@@ -2343,7 +2343,61 @@ void quant_f32_to_bf16_pair_sm86(
     }
 }
 
-// Exact l-1 Normed-Residual x True W_router[nl] Lookahead + (p-1) Active Union
+// Silqing 2.0: F32 -> triple-BF16 split (hi + md + lo = full 24-bit FP32 mantissa precision on wo_ud MMA)
+__global__ __launch_bounds__(128, 12)
+void quant_f32_to_bf16_triple_sm86(
+    const float* __restrict__ src_f32,
+    uint16_t* __restrict__ dst_hi_bf16,
+    uint16_t* __restrict__ dst_md_bf16,
+    uint16_t* __restrict__ dst_lo_bf16,
+    uint32_t n_elem
+) {
+    const uint32_t tid = blockIdx.x * 128u + threadIdx.x;
+    const uint32_t idx4 = tid * 4u;
+    if (idx4 + 3u < n_elem) {
+        const float4 vf = *reinterpret_cast<const float4*>(src_f32 + idx4);
+        const uint16_t h0 = f32_to_bf16_bits_dev(vf.x);
+        const uint16_t h1 = f32_to_bf16_bits_dev(vf.y);
+        const uint16_t h2 = f32_to_bf16_bits_dev(vf.z);
+        const uint16_t h3 = f32_to_bf16_bits_dev(vf.w);
+        const float r0 = vf.x - bf16_bits_to_f32_dev(h0);
+        const float r1 = vf.y - bf16_bits_to_f32_dev(h1);
+        const float r2 = vf.z - bf16_bits_to_f32_dev(h2);
+        const float r3 = vf.w - bf16_bits_to_f32_dev(h3);
+        const uint16_t m0 = f32_to_bf16_bits_dev(r0);
+        const uint16_t m1 = f32_to_bf16_bits_dev(r1);
+        const uint16_t m2 = f32_to_bf16_bits_dev(r2);
+        const uint16_t m3 = f32_to_bf16_bits_dev(r3);
+        const uint16_t l0 = f32_to_bf16_bits_dev(r0 - bf16_bits_to_f32_dev(m0));
+        const uint16_t l1 = f32_to_bf16_bits_dev(r1 - bf16_bits_to_f32_dev(m1));
+        const uint16_t l2 = f32_to_bf16_bits_dev(r2 - bf16_bits_to_f32_dev(m2));
+        const uint16_t l3 = f32_to_bf16_bits_dev(r3 - bf16_bits_to_f32_dev(m3));
+        *reinterpret_cast<uint2*>(dst_hi_bf16 + idx4) = make_uint2(
+            static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16),
+            static_cast<uint32_t>(h2) | (static_cast<uint32_t>(h3) << 16));
+        *reinterpret_cast<uint2*>(dst_md_bf16 + idx4) = make_uint2(
+            static_cast<uint32_t>(m0) | (static_cast<uint32_t>(m1) << 16),
+            static_cast<uint32_t>(m2) | (static_cast<uint32_t>(m3) << 16));
+        *reinterpret_cast<uint2*>(dst_lo_bf16 + idx4) = make_uint2(
+            static_cast<uint32_t>(l0) | (static_cast<uint32_t>(l1) << 16),
+            static_cast<uint32_t>(l2) | (static_cast<uint32_t>(l3) << 16));
+    } else {
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            const uint32_t k = idx4 + j;
+            if (k < n_elem) {
+                const float v = src_f32[k];
+                const uint16_t bh = f32_to_bf16_bits_dev(v);
+                const float r1 = v - bf16_bits_to_f32_dev(bh);
+                const uint16_t bm = f32_to_bf16_bits_dev(r1);
+                dst_hi_bf16[k] = bh;
+                dst_md_bf16[k] = bm;
+                dst_lo_bf16[k] = f32_to_bf16_bits_dev(r1 - bf16_bits_to_f32_dev(bm));
+            }
+        }
+    }
+}
+
+// Stage-2 Exact l-1 Normed-Residual x True W_router[nl] Lookahead + (p-1) Active Union
 __global__ __launch_bounds__(256, 5)
 void p223a_exact_router_lookahead_sm86(
     const float* __restrict__ h_in,
@@ -2461,7 +2515,7 @@ void p223a_exact_router_lookahead_sm86(
     }
 }
 
-// Fast B=1 single-warp lookahead sigmoid+bias+topM+(p-1) union (after 16-block BF16 router GEMV)
+// Fast B=1 single-warp sigmoid+bias+topM+(p-1) union emitting top-2 cold candidates in score order
 __global__ __launch_bounds__(128, 12)
 void p223a_b1_topk_union_sm86(
     const float* __restrict__ router_logits,
@@ -2474,10 +2528,12 @@ void p223a_b1_topk_union_sm86(
     uint32_t* __restrict__ out_pred_cold_bm_u32
 ) {
     __shared__ uint32_t sm_bm[4];
-    __shared__ uint32_t sm_top1_cold;
+    __shared__ uint32_t sm_top_cold[2];
+    __shared__ uint32_t sm_top_cold_cnt;
     const uint32_t tid = threadIdx.x;
     if (tid < 4u) sm_bm[tid] = 0u;
-    if (tid == 0u) sm_top1_cold = 0xFFFFFFFFu;
+    if (tid < 2u) sm_top_cold[tid] = 0xFFFFFFFFu;
+    if (tid == 0u) sm_top_cold_cnt = 0u;
     const float bias = (next_router_bias_f32 != nullptr) ? __ldg(&next_router_bias_f32[tid]) : 0.0f;
     const float score = (1.0f / (1.0f + expf(-router_logits[tid]))) + bias;
     __shared__ float sm_sc[N_EXPERTS];
@@ -2511,9 +2567,11 @@ void p223a_b1_topk_union_sm86(
             }
             if (tid == 0u) {
                 sm_bm[bi >> 5] |= (1u << (bi & 31u));
-                if (sm_top1_cold == 0xFFFFFFFFu && next_hot_mask_u32 != nullptr &&
+                if (next_hot_mask_u32 != nullptr &&
                     ((next_hot_mask_u32[bi >> 5] >> (bi & 31u)) & 1u) == 0u) {
-                    sm_top1_cold = bi;
+                    if (sm_top_cold_cnt == 0u || (sm_top_cold_cnt == 1u && t < 6u)) {
+                        sm_top_cold[sm_top_cold_cnt++] = bi;
+                    }
                 }
             }
         }
@@ -2525,15 +2583,16 @@ void p223a_b1_topk_union_sm86(
         if (out_pred_all_bm_u32 != nullptr) out_pred_all_bm_u32[tid] = bm;
         if (out_pred_cold_bm_u32 != nullptr) {
             uint32_t cbm = 0u;
-            if (sm_top1_cold < N_EXPERTS && (sm_top1_cold >> 5) == tid) {
-                cbm = (1u << (sm_top1_cold & 31u));
+            for (uint32_t c = 0u; c < 2u; ++c) {
+                const uint32_t ce = sm_top_cold[c];
+                if (ce < N_EXPERTS && (ce >> 5) == tid) cbm |= (1u << (ce & 31u));
             }
             out_pred_cold_bm_u32[tid] = cbm;
         }
     }
 }
 
-// Contractive Riccati-Cayley extrapolation damper on p >= 3 (rank-64 preserved subspace projection)
+// Stage-2 + V2 contractive Riccati-Cayley extrapolation damper on p >= 3 (strictly zero S97 orthogonal leak)
 __global__ __launch_bounds__(128, 10)
 void riccati_cayley_extrap_f32_sm86(
     const float* __restrict__ h_prev,
@@ -2549,7 +2608,9 @@ void riccati_cayley_extrap_f32_sm86(
     float eta_p,
     float alpha_cay,
     float rho_guard,
-    uint32_t enable_flag
+    uint32_t enable_flag,
+    float d_keep_scale = 1.0f,
+    float rho_total_guard = 0.0f
 ) {
     __shared__ float sm_delta[HIDDEN_SIZE];
     __shared__ float sm_proj[HIDDEN_SIZE];
@@ -2581,25 +2642,29 @@ void riccati_cayley_extrap_f32_sm86(
     }
     __syncthreads();
 
-    if (q_keep_col64 != nullptr && rank_keep > 0u) {
-        for (int gs = 0; gs < 2; ++gs) {
-            for (uint32_t r = 0u; r < rank_keep; ++r) {
-                float acc = 0.0f;
-                for (uint32_t i = tid; i < dim; i += 128u) {
-                    acc += __ldg(&q_keep_col64[static_cast<uint64_t>(i) * rank_keep + r]) * sm_proj[i];
+    auto project_sm_proj_out_qkeep = [&]() {
+        if (q_keep_col64 != nullptr && rank_keep > 0u) {
+            for (int gs = 0; gs < 2; ++gs) {
+                for (uint32_t r = 0u; r < rank_keep; ++r) {
+                    float acc = 0.0f;
+                    for (uint32_t i = tid; i < dim; i += 128u) {
+                        acc += __ldg(&q_keep_col64[static_cast<uint64_t>(i) * rank_keep + r]) * sm_proj[i];
+                    }
+                    const float coef = tree_reduce_128_sm86(acc, sm_warp4);
+                    for (uint32_t i = tid; i < dim; i += 128u) {
+                        sm_proj[i] -= coef * __ldg(&q_keep_col64[static_cast<uint64_t>(i) * rank_keep + r]);
+                    }
+                    __syncthreads();
                 }
-                const float coef = tree_reduce_128_sm86(acc, sm_warp4);
-                for (uint32_t i = tid; i < dim; i += 128u) {
-                    sm_proj[i] -= coef * __ldg(&q_keep_col64[static_cast<uint64_t>(i) * rank_keep + r]);
-                }
-                __syncthreads();
             }
         }
-    }
+    };
+    project_sm_proj_out_qkeep();
 
     float proj_ss = 0.0f;
     for (uint32_t i = tid; i < dim; i += 128u) {
         const float pv = sm_proj[i];
+        sm_delta[i] = sm_delta[i] - pv; // sm_delta now holds exact d_keep component
         proj_ss += pv * pv;
     }
     const float n_proj = sqrtf(tree_reduce_128_sm86(proj_ss, sm_warp4));
@@ -2631,14 +2696,136 @@ void riccati_cayley_extrap_f32_sm86(
             float corr = 0.0f;
 #pragma unroll
             for (uint32_t r = 0u; r < WOODBURY_RANK; ++r) corr += u_8xd[static_cast<uint64_t>(r) * dim + i] * sm_y[r];
-            const float d_keep = sm_delta[i] - sm_proj[i];
-            ho[i] = hp[i] + d_keep + scale * (sm_proj[i] - alpha_cay * corr);
+            sm_proj[i] = scale * (sm_proj[i] - alpha_cay * corr);
         }
     } else {
+        for (uint32_t i = tid; i < dim; i += 128u) sm_proj[i] = scale * sm_proj[i];
+    }
+    __syncthreads();
+
+    // Ensure full perpendicular correction (even Woodbury term) stays strictly orthogonal to Q_keep!
+    project_sm_proj_out_qkeep();
+
+    float total_sc = 1.0f;
+    if (pd != nullptr && rho_total_guard > 0.0f) {
+        float st_ss = 0.0f;
         for (uint32_t i = tid; i < dim; i += 128u) {
-            const float d_keep = sm_delta[i] - sm_proj[i];
-            ho[i] = hp[i] + d_keep + scale * sm_proj[i];
+            const float sv = d_keep_scale * sm_delta[i] + sm_proj[i];
+            st_ss += sv * sv;
         }
+        const float n_step = sqrtf(tree_reduce_128_sm86(st_ss, sm_warp4));
+        __syncthreads();
+        if (n_step > 1.0e-12f && n_step > (rho_total_guard * n_pd)) {
+            total_sc = (rho_total_guard * n_pd) / n_step;
+        }
+    }
+    for (uint32_t i = tid; i < dim; i += 128u) {
+        ho[i] = hp[i] + total_sc * (d_keep_scale * sm_delta[i] + sm_proj[i]);
+    }
+}
+
+// V2 LoopCD-Hidden pre-coda extrapolation: h' = h_R + omega * M_out(h_R - h_b) (0 extra coda FLOPs)
+__global__ __launch_bounds__(128, 12)
+void loopcd_hidden_extrap_f32_sm86(
+    const float* __restrict__ h_prev,
+    const float* h_cur,
+    float* h_out,
+    uint32_t dim,
+    float omega,
+    float outlier_rms_thresh
+) {
+    __shared__ float sm_warp4[4];
+    const uint32_t b = blockIdx.x;
+    const uint32_t tid = threadIdx.x;
+    const float* hp = h_prev + static_cast<uint64_t>(b) * dim;
+    const float* hc = h_cur  + static_cast<uint64_t>(b) * dim;
+    float* ho       = h_out  + static_cast<uint64_t>(b) * dim;
+    if (omega == 0.0f) {
+        if (ho != hc) {
+            for (uint32_t i = tid; i < dim; i += 128u) ho[i] = hc[i];
+        }
+        return;
+    }
+    float lim = 1.0e30f;
+    if (outlier_rms_thresh > 0.0f) {
+        float ss = 0.0f;
+        for (uint32_t i = tid; i < dim; i += 128u) {
+            const float c = hc[i];
+            ss += c * c;
+        }
+        const float rms = sqrtf(tree_reduce_128_sm86(ss, sm_warp4) / static_cast<float>(dim) + RMS_NORM_EPS);
+        lim = outlier_rms_thresh * rms;
+    }
+    for (uint32_t i = tid; i < dim; i += 128u) {
+        const float c = hc[i];
+        const float d = (fabsf(c) > lim) ? 0.0f : (c - hp[i]);
+        ho[i] = c + omega * d;
+    }
+}
+
+// V2 Outlier-guarded adaptive halting epilogue (outputs [rho_hat, step_ratio, cos_v, sr_clean])
+__global__ __launch_bounds__(128, 10)
+void p233c_outlier_safe_halt_sm86(
+    const float* __restrict__ prev_exit,
+    const float* __restrict__ cur_exit,
+    const float* __restrict__ prev_delta,
+    uint32_t dim,
+    float outlier_rms_thresh,
+    float* __restrict__ out_metrics4
+) {
+    __shared__ float sm_warp4[4];
+    const uint32_t tid = threadIdx.x;
+    float sc = 0.0f;
+    for (uint32_t i = tid; i < dim; i += 128u) {
+        const float b = cur_exit[i];
+        sc += b * b;
+    }
+    const float ss_cur = tree_reduce_128_sm86(sc, sm_warp4);
+    __syncthreads();
+    const float rms_cur = sqrtf(ss_cur / static_cast<float>(dim) + RMS_NORM_EPS);
+    const float lim = (outlier_rms_thresh > 0.0f) ? (outlier_rms_thresh * rms_cur) : 1.0e30f;
+
+    float sp = 0.0f, sd = 0.0f, dp = 0.0f, spd = 0.0f, sc_cln = 0.0f, sd_cln = 0.0f;
+    for (uint32_t i = tid; i < dim; i += 128u) {
+        const float a = prev_exit[i];
+        const float b = cur_exit[i];
+        const float diff = b - a;
+        sp += a * a;
+        sd += diff * diff;
+        dp += a * b;
+        if (fabsf(b) <= lim) {
+            sc_cln += a * a;
+            sd_cln += diff * diff;
+        }
+        if (prev_delta != nullptr) {
+            const float pd = prev_delta[i];
+            spd += pd * pd;
+        }
+    }
+    const float n_prev = sqrtf(tree_reduce_128_sm86(sp, sm_warp4));
+    __syncthreads();
+    const float n_cur  = sqrtf(ss_cur);
+    const float n_diff = sqrtf(tree_reduce_128_sm86(sd, sm_warp4));
+    __syncthreads();
+    const float dot_pc = tree_reduce_128_sm86(dp, sm_warp4);
+    __syncthreads();
+    const float n_pd   = (prev_delta != nullptr) ? sqrtf(tree_reduce_128_sm86(spd, sm_warp4)) : 0.0f;
+    __syncthreads();
+    const float n_pc_cln = sqrtf(tree_reduce_128_sm86(sc_cln, sm_warp4));
+    __syncthreads();
+    const float n_dc_cln = sqrtf(tree_reduce_128_sm86(sd_cln, sm_warp4));
+
+    if (tid == 0u) {
+        const float step_ratio = n_diff / (n_prev + 1.0e-6f);
+        const float sr_clean   = n_dc_cln / (n_pc_cln + 1.0e-6f);
+        const float cos_v = (n_prev > 0.0f && n_cur > 0.0f)
+            ? fminf(1.0f, fmaxf(-1.0f, dot_pc / (n_prev * n_cur)))
+            : ((n_prev == 0.0f && n_cur == 0.0f) ? 1.0f : 0.0f);
+        const float rho_hat = (prev_delta != nullptr && n_pd > 1.0e-12f) ? (n_diff / n_pd) : 0.0f;
+        out_metrics4[0] = rho_hat;
+        out_metrics4[1] = step_ratio;
+        out_metrics4[2] = cos_v;
+        out_metrics4[3] = sr_clean;
     }
 }
 
