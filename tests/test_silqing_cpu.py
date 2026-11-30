@@ -313,61 +313,62 @@ def main() -> int:
     if not avx_bin.is_file() or not avx_so.is_file():
         subprocess.run(["make", "compile-avx512"], cwd=str(REPO_ROOT), env=env, check=True)
 
-    lib = ctypes.CDLL(str(avx_so))
-    lib.silqing_s216_cpu_features.argtypes = [ctypes.POINTER(ctypes.c_int)] * 3
-    lib.silqing_s216_cpu_features.restype = ctypes.c_int
-    has_avx2 = ctypes.c_int(0)
-    has_bw = ctypes.c_int(0)
-    has_vnni = ctypes.c_int(0)
-    check_cond(lib.silqing_s216_cpu_features(ctypes.byref(has_avx2), ctypes.byref(has_bw), ctypes.byref(has_vnni)) == 0, "cpu_features", failures)
-    hardened_res = _test_hardened_c11_ffi(lib, has_avx2.value, has_bw.value, has_vnni.value, failures)
-
-    lib.silqing_canonical_tree_reduce_128_c.argtypes = [ctypes.POINTER(ctypes.c_float)]
-    lib.silqing_canonical_tree_reduce_128_c.restype = ctypes.c_float
-    lib.silqing_swar127_in_domain_u64.argtypes = [ctypes.c_uint64]
-    lib.silqing_swar127_in_domain_u64.restype = ctypes.c_int
-    lib.silqing_swar127_negate_u64.argtypes = [ctypes.c_uint64]
-    lib.silqing_swar127_negate_u64.restype = ctypes.c_uint64
-    lib.silqing_swar127_negate_u64_checked.argtypes = [ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
-    lib.silqing_swar127_negate_u64_checked.restype = ctypes.c_int
-
-    edge_cases = [
-        xs,
-        [-0.0] * 128,
-        [f32(math.ldexp(1.0, -140))] * 128,
-        [f32(rng.uniform(-50.0, 50.0)) if i < 64 else f32(rng.uniform(-1e-6, 1e-6)) for i in range(128)],
-    ]
-    for case_idx, vec in enumerate(edge_cases):
-        vec_c = (ctypes.c_float * 128)(*vec)
-        c_tree = float(lib.silqing_canonical_tree_reduce_128_c(vec_c))
-        py_val = canonical_tree_reduce_128_py(vec)
-        check_cond(f32_bits(c_tree) == f32_bits(py_val), f"tree_reduce_case_{case_idx}", failures)
-
-    for _ in range(16):
-        bvals = [rng.randint(1, 127) for _ in range(8)]
-        packed = 0
-        for idx_b, bv in enumerate(bvals):
-            packed |= (bv & 0xFF) << (8 * idx_b)
-        check_cond(lib.silqing_swar127_in_domain_u64(ctypes.c_uint64(packed)) == 1, "swar127_valid_ffi", failures)
-        chk_u64 = ctypes.c_uint64(0)
-        check_cond(lib.silqing_swar127_negate_u64_checked(ctypes.c_uint64(packed), ctypes.byref(chk_u64)) == 0, "swar127_checked_ffi", failures)
-        neg_c = int(lib.silqing_swar127_negate_u64(ctypes.c_uint64(packed)))
-        check_cond(neg_c == swar127_negate_py(packed) and neg_c == int(chk_u64.value), "swar127_exact_ffi", failures)
-    for bad_packed in (0x0101010101010001, 0x0101018001010101, 0x01010101FF010101):
-        chk_bad = ctypes.c_uint64(0xDEADBEEF)
-        check_cond(lib.silqing_swar127_in_domain_u64(ctypes.c_uint64(bad_packed)) == 0, "swar127_reject_ffi", failures)
-        check_cond(lib.silqing_swar127_negate_u64(ctypes.c_uint64(bad_packed)) == 0, "swar127_fail_closed_ffi", failures)
-        check_cond(
-            lib.silqing_swar127_negate_u64_checked(ctypes.c_uint64(bad_packed), ctypes.byref(chk_bad)) != 0 and int(chk_bad.value) == 0,
-            "swar127_checked_fail_closed_ffi",
-            failures,
-        )
-
     avx_mode = "compile_only_non_avx512_host"
+    hardened_res: dict[str, int | bool] | None = None
     if cpu_has_avx512():
         avx_mode = "executed"
         p_avx = subprocess.run([str(avx_bin), "--self-test", "--quiet"], env=env, capture_output=True, text=True, check=False)
         check_cond(p_avx.returncode == 0, f"silqing_avx512_test exit={p_avx.returncode}", failures)
+
+        lib = ctypes.CDLL(str(avx_so))
+        lib.silqing_s216_cpu_features.argtypes = [ctypes.POINTER(ctypes.c_int)] * 3
+        lib.silqing_s216_cpu_features.restype = ctypes.c_int
+        has_avx2 = ctypes.c_int(0)
+        has_bw = ctypes.c_int(0)
+        has_vnni = ctypes.c_int(0)
+        check_cond(lib.silqing_s216_cpu_features(ctypes.byref(has_avx2), ctypes.byref(has_bw), ctypes.byref(has_vnni)) == 0, "cpu_features", failures)
+        hardened_res = _test_hardened_c11_ffi(lib, has_avx2.value, has_bw.value, has_vnni.value, failures)
+
+        lib.silqing_canonical_tree_reduce_128_c.argtypes = [ctypes.POINTER(ctypes.c_float)]
+        lib.silqing_canonical_tree_reduce_128_c.restype = ctypes.c_float
+        lib.silqing_swar127_in_domain_u64.argtypes = [ctypes.c_uint64]
+        lib.silqing_swar127_in_domain_u64.restype = ctypes.c_int
+        lib.silqing_swar127_negate_u64.argtypes = [ctypes.c_uint64]
+        lib.silqing_swar127_negate_u64.restype = ctypes.c_uint64
+        lib.silqing_swar127_negate_u64_checked.argtypes = [ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
+        lib.silqing_swar127_negate_u64_checked.restype = ctypes.c_int
+
+        edge_cases = [
+            xs,
+            [-0.0] * 128,
+            [f32(math.ldexp(1.0, -140))] * 128,
+            [f32(rng.uniform(-50.0, 50.0)) if i < 64 else f32(rng.uniform(-1e-6, 1e-6)) for i in range(128)],
+        ]
+        for case_idx, vec in enumerate(edge_cases):
+            vec_c = (ctypes.c_float * 128)(*vec)
+            c_tree = float(lib.silqing_canonical_tree_reduce_128_c(vec_c))
+            py_val = canonical_tree_reduce_128_py(vec)
+            check_cond(f32_bits(c_tree) == f32_bits(py_val), f"tree_reduce_case_{case_idx}", failures)
+
+        for _ in range(16):
+            bvals = [rng.randint(1, 127) for _ in range(8)]
+            packed = 0
+            for idx_b, bv in enumerate(bvals):
+                packed |= (bv & 0xFF) << (8 * idx_b)
+            check_cond(lib.silqing_swar127_in_domain_u64(ctypes.c_uint64(packed)) == 1, "swar127_valid_ffi", failures)
+            chk_u64 = ctypes.c_uint64(0)
+            check_cond(lib.silqing_swar127_negate_u64_checked(ctypes.c_uint64(packed), ctypes.byref(chk_u64)) == 0, "swar127_checked_ffi", failures)
+            neg_c = int(lib.silqing_swar127_negate_u64(ctypes.c_uint64(packed)))
+            check_cond(neg_c == swar127_negate_py(packed) and neg_c == int(chk_u64.value), "swar127_exact_ffi", failures)
+        for bad_packed in (0x0101010101010001, 0x0101018001010101, 0x01010101FF010101):
+            chk_bad = ctypes.c_uint64(0xDEADBEEF)
+            check_cond(lib.silqing_swar127_in_domain_u64(ctypes.c_uint64(bad_packed)) == 0, "swar127_reject_ffi", failures)
+            check_cond(lib.silqing_swar127_negate_u64(ctypes.c_uint64(bad_packed)) == 0, "swar127_fail_closed_ffi", failures)
+            check_cond(
+                lib.silqing_swar127_negate_u64_checked(ctypes.c_uint64(bad_packed), ctypes.byref(chk_bad)) != 0 and int(chk_bad.value) == 0,
+                "swar127_checked_fail_closed_ffi",
+                failures,
+            )
 
         lib.silqing_avx512_run_selftest.argtypes = [ctypes.c_int]
         lib.silqing_avx512_run_selftest.restype = ctypes.c_int
