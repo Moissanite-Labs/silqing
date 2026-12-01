@@ -17,6 +17,9 @@
 * **Hugging Face Model Release (`Silqing 2.0`):** [`ahrazzle/Silqing-2.0`](https://huggingface.co/ahrazzle/Silqing-2.0) (includes root `config.json` with `trackDownloads: true` and full `SHA256SUMS`, paired in [**`SiliQuant Flagships`**](https://huggingface.co/collections/ahrazzle/siliquant-flagships-6b09fd348ec8b911eb469008); supersedes [`ahrazzle/Silqing`](https://huggingface.co/ahrazzle/Silqing))
 * **Upstream Base Model:** [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (`Apache-2.0`)
 * **License:** Apache License 2.0 ([`LICENSE`](LICENSE), [`NOTICE_UPSTREAM_LICENSE.txt`](NOTICE_UPSTREAM_LICENSE.txt))
+* **Asymmetric Sensitivity Study:** [`docs/ASYMMETRIC_SENSITIVITY_STUDY.md`](docs/ASYMMETRIC_SENSITIVITY_STUDY.md) — four-arm controlled study (`-30.76%` footprint, Passkey `40/40`, causal `+0.0648` GSM8K NLL vs matched-byte null; 2-bit early layers falsified at `+0.2104` WikiText-2 NLL).
+* **Silqing-2.1-Compact Roadmap:** [`docs/SILQING_2_1_COMPACT_ROADMAP.md`](docs/SILQING_2_1_COMPACT_ROADMAP.md) — `3-bit` early layers, protected `v_proj`/`o_proj`/`L18` PKM, tiered `lm_head`/`embed`, `<= 9.5 GB` with falsifiable acceptance gates.
+* **Allocation Spec Test:** [`tests/test_asymmetric_allocation_spec.py`](tests/test_asymmetric_allocation_spec.py) — pure-Python exact bit-budget, footprint-bound, and fail-closed negative-control checks for the roadmap.
 
 ---
 
